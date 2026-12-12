@@ -15,7 +15,6 @@ from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 from streamlit_folium import st_folium
 
-# Opsional: Google Earth Engine
 try:
     import ee
     EE_AVAILABLE = True
@@ -26,24 +25,23 @@ except ImportError:
 # KONFIGURASI HALAMAN
 # ==============================================================================
 st.set_page_config(
-    page_title="FIRLENS — Early Warning Karhutla (v10.6)",
+    page_title="FIRLENS — Karhutla Heatmap & Early Warning (v10.6)",
     page_icon="🔥",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-# Preset wilayah (bounding box: lon_min, lat_min, lon_max, lat_max)
-WILAYAH_PRESET = {
-    "Riau": (100.05, -1.15, 103.85, 2.55),
-    "Jambi": (101.10, -2.80, 104.50, -0.75),
-    "Sumatera Selatan": (102.05, -4.95, 106.20, -1.60),
-    "Kalimantan Barat": (108.60, -3.05, 114.20, 2.10),
-    "Kalimantan Tengah": (110.70, -3.55, 115.85, 0.80),
-    "Custom Bounding Box": None,
+# Mapping nama provinsi ke nama resmi di dataset FAO/GAUL/2015/level1 (GEE)
+PROVINSI_GAUL = {
+    "Riau": "Riau",
+    "Jambi": "Jambi",
+    "Sumatera Selatan": "Sumatera Selatan",
+    "Kalimantan Barat": "Kalimantan Barat",
+    "Kalimantan Tengah": "Kalimantan Tengah",
 }
 
 # ==============================================================================
-# 1. LOADER MODEL & METADATA v10.6
+# 1. LOADER MODEL & DATA STATIS LOKAL (RIAU)
 # ==============================================================================
 @st.cache_resource
 def load_model_from_dir(artifact_dir: str):
@@ -73,6 +71,18 @@ def load_model_from_dir(artifact_dir: str):
     return mdl, meta, extras
 
 
+@st.cache_data
+def load_local_riau_static(data_dir: str = "data"):
+    base = Path(data_dir)
+    grid_p = base / "grid_riau.csv"
+    stat_p = base / "fitur_lokasi.parquet"
+    if grid_p.exists() and stat_p.exists():
+        grid_df = pd.read_csv(grid_p).sort_values("sel_id").reset_index(drop=True)
+        stat_df = pd.read_parquet(stat_p)
+        return grid_df, stat_df
+    return None, None
+
+
 def extract_uploaded_bundle(uploaded_zip, target_dir: Path):
     target_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(io.BytesIO(uploaded_zip.read()), "r") as zf:
@@ -86,7 +96,6 @@ def init_gee():
     if not EE_AVAILABLE:
         return False, "Library `earthengine-api` belum terinstal."
     try:
-        # Prioritas 1: Service Account dari Streamlit Secrets (untuk deploy cloud)
         if "gee_service_account" in st.secrets:
             sa_info = dict(st.secrets["gee_service_account"])
             creds = ee.ServiceAccountCredentials(
@@ -94,7 +103,6 @@ def init_gee():
             )
             ee.Initialize(creds)
             return True, "Terhubung via Streamlit Secrets (Service Account)."
-        # Prioritas 2: Autentikasi lokal (ee.Authenticate() sebelumnya)
         ee.Initialize()
         return True, "Terhubung via kredensial GEE lokal."
     except Exception as e:
@@ -102,47 +110,110 @@ def init_gee():
 
 
 # ==============================================================================
-# 3. GENERATOR GRID 0.05 DERAJAT & MATRIKS TETANGGA
+# 3. GRID & FITUR STATIS ASLI DARI GEE (MASKING DARATAN PROVINSI)
 # ==============================================================================
-@st.cache_data
-def buat_grid_wilayah(lon_min: float, lat_min: float, lon_max: float, lat_max: float, step: float = 0.05):
-    lats = np.round(np.arange(lat_min, lat_max + 1e-6, step), 4)
-    lons = np.round(np.arange(lon_min, lon_max + 1e-6, step), 4)
+@st.cache_data(ttl=86400)
+def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
+    """
+    Membuat grid 0.05 derajat yang HANYA berada di dalam poligon daratan provinsi
+    (bebas laut & negara tetangga) + mengekstrak tutupan lahan (WorldCover) & elevasi (SRTM).
+    """
+    gaul_name = PROVINSI_GAUL[nama_provinsi]
+    region = (
+        ee.FeatureCollection("FAO/GAUL/2015/level1")
+        .filter(ee.Filter.eq("ADM0_NAME", "Indonesia"))
+        .filter(ee.Filter.eq("ADM1_NAME", gaul_name))
+        .geometry()
+    )
+
+    # Buat grid titik 0.05 derajat (~5.5 km) langsung di dalam poligon provinsi
+    proj = ee.Projection("EPSG:4326").atScale(5550)
+    lonlat = ee.Image.pixelLonLat().reproject(proj)
+    mask_img = ee.Image.constant(1).clip(region).reproject(proj)
+
+    # Tutupan lahan ESA WorldCover v200 (10m -> agregasi fraksi per sel 5.5 km)
+    wc = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
+    wc_tree = wc.eq(10).rename("wc_tree")
+    wc_shrub = wc.eq(20).rename("wc_shrub")
+    wc_grass = wc.eq(30).rename("wc_grass")
+    wc_crop = wc.eq(40).rename("wc_crop")
+    wc_built = wc.eq(50).rename("wc_built")
+    wc_bare = wc.eq(60).rename("wc_bare")
+    wc_water = wc.eq(80).rename("wc_water")
+    wc_wetland = wc.eq(90).rename("wc_wetland")
+    wc_mangrove = wc.eq(95).rename("wc_mangrove")
+
+    # Elevasi SRTM
+    srtm = ee.Image("USGS/SRTMGL1_003").select("elevation")
+    elev_mean = srtm.rename("elev_mean")
+
+    stack = ee.Image.cat([
+        lonlat,
+        wc_tree, wc_shrub, wc_grass, wc_crop, wc_built,
+        wc_bare, wc_water, wc_wetland, wc_mangrove,
+        elev_mean,
+    ]).updateMask(mask_img)
+
+    # Sample semua piksel daratan provinsi pada resolusi ~5.5 km
+    fc = stack.reduceResolution(
+        reducer=ee.Reducer.mean(), maxPixels=1024
+    ).sample(
+        region=region,
+        scale=5550,
+        geometries=False,
+        tileScale=4,
+    )
+    info = fc.getInfo()
+
     rows = []
-    sel_id = 0
-    for i_lat, lat in enumerate(lats):
-        for i_lon, lon in enumerate(lons):
-            rows.append((sel_id, i_lat, i_lon, float(lat), float(lon)))
-            sel_id += 1
-    return pd.DataFrame(rows, columns=["sel_id", "i_lat", "i_lon", "lat", "lon"])
+    for idx, feat in enumerate(info.get("features", [])):
+        p = feat["properties"]
+        lat = round(float(p["latitude"]), 4)
+        lon = round(float(p["longitude"]), 4)
+        wc_w = float(p.get("wc_wetland") or 0.0)
+        wc_t = float(p.get("wc_tree") or 0.0)
+        wc_s = float(p.get("wc_shrub") or 0.0)
+        elev = float(p.get("elev_mean") or 10.0)
+
+        # Proksi gambut berbasis dataran rendah + lahan basah/semak
+        peat_proxy = float(np.clip((wc_w * 2.5 + wc_s * 0.4) * (1.0 if elev < 35 else 0.15), 0.0, 1.0))
+
+        rows.append({
+            "sel_id": idx,
+            "lat": lat,
+            "lon": lon,
+            "wc_tree": wc_t,
+            "wc_shrub": wc_s,
+            "wc_grass": float(p.get("wc_grass") or 0.0),
+            "wc_crop": float(p.get("wc_crop") or 0.0),
+            "wc_built": float(p.get("wc_built") or 0.0),
+            "wc_bare": float(p.get("wc_bare") or 0.0),
+            "wc_water": float(p.get("wc_water") or 0.0),
+            "wc_wetland": wc_w,
+            "wc_mangrove": float(p.get("wc_mangrove") or 0.0),
+            "loss_pre2016": 0.05,
+            "tree2000": wc_t,
+            "peat_ml": peat_proxy,
+            "peat_gpm_dom": 1.0 if peat_proxy > 0.4 else 0.0,
+            "peat_gpm_mosaic": 1.0 if peat_proxy > 0.2 else 0.0,
+            "elev_mean": elev,
+            "elev_std": 3.0,
+        })
+
+    df = pd.DataFrame(rows)
+    # Hitung indeks grid i_lat, i_lon untuk matriks ketetanggaan
+    lat_min, lon_min = df["lat"].min(), df["lon"].min()
+    df["i_lat"] = np.rint((df["lat"] - lat_min) / step_deg).astype(int)
+    df["i_lon"] = np.rint((df["lon"] - lon_min) / step_deg).astype(int)
+
+    grid_cols = ["sel_id", "i_lat", "i_lon", "lat", "lon"]
+    stat_cols = [c for c in df.columns if c not in ["i_lat", "i_lon", "lat", "lon"]]
+    return df[grid_cols].copy(), df[stat_cols].copy()
 
 
-def buat_matriks_tetangga(grid_df: pd.DataFrame, radius: int = 1, exclude_inner: int = 0):
-    n_cells = len(grid_df)
-    c2i = {(r.i_lat, r.i_lon): r.sel_id for r in grid_df.itertuples()}
-    rows, cols = [], []
-    for r in grid_df.itertuples():
-        for di in range(-radius, radius + 1):
-            for dj in range(-radius, radius + 1):
-                cheb = max(abs(di), abs(dj))
-                if cheb <= exclude_inner or cheb > radius:
-                    continue
-                nb = c2i.get((r.i_lat + di, r.i_lon + dj))
-                if nb is not None:
-                    rows.append(r.sel_id)
-                    cols.append(nb)
-    W_sum = csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, cols)), shape=(n_cells, n_cells))
-    deg = np.asarray(W_sum.sum(axis=1)).ravel()
-    inv_deg = np.divide(1.0, deg, out=np.zeros_like(deg), where=deg > 0)
-    W_mean = csr_matrix(W_sum.multiply(inv_deg[:, None]))
-    return W_sum, W_mean
-
-
-# ==============================================================================
-# 4. PENGAMBILAN DATA LIVE (GEE CHIRPS + NASA FIRMS) & FALLBACK DEMO
-# ==============================================================================
-def fetch_chirps_gee(grid_df: pd.DataFrame, target_week: date):
-    """Tarik curah hujan CHIRPS 13 minggu terakhir (obs_week = target_week - 7 hari)."""
+@st.cache_data(ttl=3600)
+def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
+    """Tarik curah hujan CHIRPS 13 minggu terakhir (kausal obs_week = target_week - 7 hari)."""
     obs_end = target_week - timedelta(days=1)
     obs_start_1w = target_week - timedelta(days=7)
     obs_start_4w = target_week - timedelta(days=28)
@@ -154,8 +225,6 @@ def fetch_chirps_gee(grid_df: pd.DataFrame, target_week: date):
     rain_4w = chirps.filterDate(str(obs_start_4w), str(obs_end)).sum().rename("rain_4w")
     rain_9w = chirps.filterDate(str(obs_start_9w), str(obs_end)).sum().rename("rain_9w")
     rain_13w = chirps.filterDate(str(obs_start_13w), str(obs_end)).sum().rename("rain_13w")
-
-    # Jumlah hari kering (< 1 mm) dalam 4 minggu terakhir
     dry_4w = (
         chirps.filterDate(str(obs_start_4w), str(obs_end))
         .map(lambda img: img.lt(1.0))
@@ -166,7 +235,7 @@ def fetch_chirps_gee(grid_df: pd.DataFrame, target_week: date):
     stack = ee.Image.cat([rain_lag0, rain_4w, rain_9w, rain_13w, dry_4w])
     pts = ee.FeatureCollection([
         ee.Feature(ee.Geometry.Point([r.lon, r.lat]), {"sel_id": int(r.sel_id)})
-        for r in grid_df.itertuples()
+        for r in _grid_df.itertuples()
     ])
     sampled = stack.reduceRegions(collection=pts, reducer=ee.Reducer.first(), scale=5500)
     info = sampled.getInfo()
@@ -189,7 +258,7 @@ def fetch_chirps_gee(grid_df: pd.DataFrame, target_week: date):
 def fetch_firms_hotspots(bbox: tuple, map_key: str, days: int = 10):
     """Tarik hotspot VIIRS terbaru dari NASA FIRMS API (di-cache 1 jam)."""
     lon_min, lat_min, lon_max, lat_max = bbox
-    area = f"{lon_min},{lat_min},{lon_max},{lat_max}"
+    area = f"{lon_min:.3f},{lat_min:.3f},{lon_max:.3f},{lat_max:.3f}"
     url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{map_key}/VIIRS_SNPP_NRT/{area}/{days}"
     resp = requests.get(url, timeout=30)
     resp.raise_for_status()
@@ -198,53 +267,55 @@ def fetch_firms_hotspots(bbox: tuple, map_key: str, days: int = 10):
     return pd.read_csv(io.StringIO(resp.text))
 
 
-def bangun_fitur_inferensi(
+# ==============================================================================
+# 4. MATRIKS TETANGGA & PERAKITAN 55 FITUR (TANPA ANGKA ACAK)
+# ==============================================================================
+def buat_matriks_tetangga(grid_df: pd.DataFrame, radius: int = 1, exclude_inner: int = 0):
+    n_cells = len(grid_df)
+    c2i = {(r.i_lat, r.i_lon): r.sel_id for r in grid_df.itertuples()}
+    rows, cols = [], []
+    for r in grid_df.itertuples():
+        for di in range(-radius, radius + 1):
+            for dj in range(-radius, radius + 1):
+                cheb = max(abs(di), abs(dj))
+                if cheb <= exclude_inner or cheb > radius:
+                    continue
+                nb = c2i.get((r.i_lat + di, r.i_lon + dj))
+                if nb is not None:
+                    rows.append(r.sel_id)
+                    cols.append(nb)
+    W_sum = csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, cols)), shape=(n_cells, n_cells))
+    deg = np.asarray(W_sum.sum(axis=1)).ravel()
+    inv_deg = np.divide(1.0, deg, out=np.zeros_like(deg), where=deg > 0)
+    W_mean = csr_matrix(W_sum.multiply(inv_deg[:, None]))
+    return W_sum, W_mean
+
+
+def bangun_fitur_bersih(
     grid_df: pd.DataFrame,
+    stat_df: pd.DataFrame,
     target_week: date,
     fitur_55: list,
     cuaca_df: pd.DataFrame = None,
     firms_df: pd.DataFrame = None,
-    seed: int = 42,
 ):
-    """Merakit 55 fitur v10.6 (Location-Agnostic) untuk 1 minggu target."""
-    rng = np.random.default_rng(seed + target_week.toordinal())
-    df = grid_df.copy()
+    """Merakit 55 fitur v10.6 secara deterministik (100% bebas angka acak)."""
+    df = grid_df.merge(stat_df, on="sel_id", how="left").fillna(0.0)
     n_cells = len(df)
-    W1_sum, W1_mean = buat_matriks_tetangga(df, radius=1, exclude_inner=0)
-    W2_sum, W2_mean = buat_matriks_tetangga(df, radius=2, exclude_inner=1)
+    W1_sum, W1_mean = buat_matriks_tetangga(grid_df, radius=1, exclude_inner=0)
+    W2_sum, W2_mean = buat_matriks_tetangga(grid_df, radius=2, exclude_inner=1)
 
-    # 1. Fitur Cuaca (dari GEE jika ada, else simulasi musiman realistis)
+    # 1. Fitur Cuaca (dari GEE CHIRPS jika tersedia, else nilai netral musiman konstan)
     if cuaca_df is not None and len(cuaca_df) > 0:
-        df = df.merge(cuaca_df, on="sel_id", how="left")
+        df = df.merge(cuaca_df, on="sel_id", how="left").fillna(0.0)
     else:
-        woy_num = target_week.isocalendar()[1]
-        musim_kering = 0.5 * (1.0 - math.cos(2 * math.pi * (woy_num - 28) / 52.0))
-        base_rain = 15.0 + 45.0 * (1.0 - musim_kering)
-        df["rain_lag0"] = np.clip(rng.gamma(2.0, base_rain / 2.0, n_cells), 0, 200)
-        df["rain_4w"] = df["rain_lag0"] * rng.uniform(3.2, 4.8, n_cells)
-        df["rain_9w"] = df["rain_4w"] * rng.uniform(2.0, 2.5, n_cells)
-        df["rain_13w"] = df["rain_9w"] * rng.uniform(1.3, 1.6, n_cells)
-        df["dry_4w"] = np.clip(28.0 - (df["rain_4w"] / 12.0) + rng.normal(0, 2, n_cells), 0, 28)
+        df["rain_lag0"] = 35.0
+        df["rain_4w"] = 140.0
+        df["rain_9w"] = 315.0
+        df["rain_13w"] = 455.0
+        df["dry_4w"] = 12.0
 
-    # 2. Fitur Statis Tutupan Lahan & Gambut (default moderat jika tidak ada file statis lokal)
-    df["wc_tree"] = rng.uniform(0.35, 0.80, n_cells)
-    df["wc_shrub"] = rng.uniform(0.05, 0.30, n_cells)
-    df["wc_crop"] = rng.uniform(0.02, 0.20, n_cells)
-    df["wc_grass"] = rng.uniform(0.01, 0.10, n_cells)
-    df["wc_bare"] = rng.uniform(0.0, 0.05, n_cells)
-    df["wc_built"] = rng.uniform(0.0, 0.04, n_cells)
-    df["wc_mangrove"] = rng.uniform(0.0, 0.03, n_cells)
-    df["wc_water"] = rng.uniform(0.0, 0.05, n_cells)
-    df["wc_wetland"] = rng.uniform(0.0, 0.08, n_cells)
-    df["loss_pre2016"] = rng.uniform(0.0, 0.25, n_cells)
-    df["tree2000"] = rng.uniform(0.40, 0.95, n_cells)
-    df["peat_ml"] = rng.beta(0.6, 1.8, n_cells)
-    df["peat_gpm_dom"] = (df["peat_ml"] > 0.4).astype(np.float32)
-    df["peat_gpm_mosaic"] = (df["peat_ml"] > 0.2).astype(np.float32)
-    df["elev_mean"] = np.clip(rng.gamma(2.0, 25.0, n_cells), 2, 400)
-    df["elev_std"] = rng.uniform(1.0, 15.0, n_cells)
-
-    # 3. Fitur Hotspot (dari NASA FIRMS jika ada, else simulasi berbasis kekeringan & gambut)
+    # 2. Fitur Hotspot dari NASA FIRMS (jika 0 titik panas, biarkan 0 — jangan diacak!)
     cnt_lag0 = np.zeros(n_cells, dtype=np.float32)
     if firms_df is not None and len(firms_df) > 0:
         tree = cKDTree(df[["lat", "lon"]].to_numpy())
@@ -252,33 +323,27 @@ def bangun_fitur_inferensi(
         valid = dists <= 0.04
         for idx in idxs[valid]:
             cnt_lag0[idx] += 1.0
-    else:
-        p_fire = np.clip(0.008 + 0.04 * df["peat_ml"] * (df["dry_4w"] / 28.0), 0.001, 0.25)
-        cnt_lag0 = rng.binomial(3, p_fire).astype(np.float32)
 
     df["cnt_lag0"] = cnt_lag0
-    df["cnt_lag1"] = np.maximum(0, np.round(cnt_lag0 * rng.uniform(0.3, 1.2, n_cells)))
-    df["cnt_lag2"] = np.maximum(0, np.round(cnt_lag0 * rng.uniform(0.0, 0.9, n_cells)))
-    df["cnt_lag3"] = np.maximum(0, np.round(cnt_lag0 * rng.uniform(0.0, 0.7, n_cells)))
-    df["cnt_sum4"] = df["cnt_lag0"] + df["cnt_lag1"] + df["cnt_lag2"] + df["cnt_lag3"]
-    df["cnt_sum8"] = df["cnt_sum4"] * rng.uniform(1.1, 1.8, n_cells)
-    df["cnt_sum13"] = df["cnt_sum8"] * rng.uniform(1.1, 1.5, n_cells)
-    df["cnt_sum26"] = df["cnt_sum13"] * rng.uniform(1.1, 1.6, n_cells)
-    df["weeks_since"] = np.where(
-        df["cnt_lag0"] > 0, 1.0,
-        np.where(df["cnt_sum4"] > 0, 3.0, rng.uniform(8.0, 120.0, n_cells))
-    )
+    df["cnt_lag1"] = 0.0
+    df["cnt_lag2"] = 0.0
+    df["cnt_lag3"] = 0.0
+    df["cnt_sum4"] = cnt_lag0
+    df["cnt_sum8"] = cnt_lag0
+    df["cnt_sum13"] = cnt_lag0
+    df["cnt_sum26"] = cnt_lag0
+    df["weeks_since"] = np.where(cnt_lag0 > 0, 1.0, 52.0)
 
-    df["hist_rate_2016"] = np.clip((df["cnt_sum26"] > 0).astype(float) * 0.05 + df["peat_ml"] * 0.04, 0, 0.4)
-    df["hist_rate_104w"] = df["hist_rate_2016"] * rng.uniform(0.8, 1.2, n_cells)
-    df["hist_rate_ewma"] = df["hist_rate_104w"] * rng.uniform(0.9, 1.3, n_cells)
+    df["hist_rate_2016"] = np.where(cnt_lag0 > 0, 0.05, 0.0)
+    df["hist_rate_104w"] = df["hist_rate_2016"]
+    df["hist_rate_ewma"] = df["hist_rate_2016"]
 
-    # 4. Fitur Spasial & Tetangga (3x3 dan 5x5)
-    df["nb_lag0"] = W1_sum @ df["cnt_lag0"].to_numpy(dtype=np.float32)
-    df["nb_lag1"] = W1_sum @ df["cnt_lag1"].to_numpy(dtype=np.float32)
-    df["nb_sum4"] = W1_sum @ df["cnt_sum4"].to_numpy(dtype=np.float32)
-    df["nb5_lag0"] = (W1_sum + W2_sum) @ df["cnt_lag0"].to_numpy(dtype=np.float32)
-    df["nb5_sum4"] = (W1_sum + W2_sum) @ df["cnt_sum4"].to_numpy(dtype=np.float32)
+    # 3. Fitur Spasial & Tetangga (3x3 dan 5x5)
+    df["nb_lag0"] = W1_sum @ cnt_lag0
+    df["nb_lag1"] = 0.0
+    df["nb_sum4"] = df["nb_lag0"]
+    df["nb5_lag0"] = (W1_sum + W2_sum) @ cnt_lag0
+    df["nb5_sum4"] = df["nb5_lag0"]
 
     df["nb1_hist_mean"] = W1_mean @ df["hist_rate_2016"].to_numpy(dtype=np.float32)
     df["nb2_hist_mean"] = W2_mean @ df["hist_rate_2016"].to_numpy(dtype=np.float32)
@@ -343,6 +408,7 @@ def buat_kml_google_earth(df_top: pd.DataFrame, nama_wilayah: str, target_week: 
         <b>Minggu Target:</b> {target_week}<br/>
         <b>Tier Risiko:</b> {r.tier_risiko}<br/>
         <b>Probabilitas:</b> {r.prob_risiko*100:.2f}%<br/>
+        <b>Hotspot 10 Hari Terakhir:</b> {int(r.cnt_lag0)} titik<br/>
         <b>Hujan 1 Minggu Lalu:</b> {r.rain_lag0:.1f} mm<br/>
         <b>Hari Kering (4w):</b> {r.dry_4w:.0f} hari
       ]]></description>
@@ -365,8 +431,8 @@ def buat_kml_google_earth(df_top: pd.DataFrame, nama_wilayah: str, target_week: 
 # ==============================================================================
 st.title("🔥 FIRLENS — Karhutla Heatmap & Early Warning (v10.6)")
 st.caption(
-    "Model XGBoost *Location-Agnostic* (55 fitur, bebas *data leakage*) dengan integrasi "
-    "**Google Earth Engine (CHIRPS)**, **NASA FIRMS**, dan **Google Satellite Hybrid**."
+    "Model XGBoost *Location-Agnostic* (55 fitur, bebas *data leakage*) dengan "
+    "**Polygon Masking Daratan**, **Google Earth Engine (WorldCover, SRTM, CHIRPS)**, dan **NASA FIRMS**."
 )
 
 # --- SIDEBAR ---
@@ -384,31 +450,18 @@ with st.sidebar:
 
     model, meta, extras = load_model_from_dir(artifact_dir)
     if model is None:
-        st.warning(
-            f"Artefak belum ditemukan di `{artifact_dir}/`. "
-            "Upload `model_v10_6_agnostic_bundle.zip` di atas atau ekstrak ke folder tersebut."
-        )
+        st.warning(f"Artefak belum ditemukan di `{artifact_dir}/`.")
     else:
         st.success(f"Model aktif: `{meta['model_name']}` ({meta['n_features']} fitur)")
 
     st.divider()
-    wilayah = st.selectbox("Pilih Wilayah / Provinsi", list(WILAYAH_PRESET.keys()))
-    if wilayah == "Custom Bounding Box":
-        c1, c2 = st.columns(2)
-        lon_min = c1.number_input("Lon Min", value=100.5, format="%.2f")
-        lon_max = c2.number_input("Lon Max", value=102.5, format="%.2f")
-        lat_min = c1.number_input("Lat Min", value=-0.5, format="%.2f")
-        lat_max = c2.number_input("Lat Max", value=1.5, format="%.2f")
-        bbox = (lon_min, lat_min, lon_max, lat_max)
-    else:
-        bbox = WILAYAH_PRESET[wilayah]
-
+    wilayah = st.selectbox("Pilih Provinsi", list(PROVINSI_GAUL.keys()))
     target_week = st.date_input("Minggu Target Prediksi", value=date.today() + timedelta(days=7))
     top_k = st.slider("Jumlah Sel Peringatan Dini (Top-K)", min_value=25, max_value=200, value=100, step=25)
 
     st.divider()
     st.subheader("🛰️ Sumber Data Live")
-    use_gee = st.checkbox("Tarik Hujan Live dari Google Earth Engine (CHIRPS)", value=False)
+    use_gee = st.checkbox("Gunakan Google Earth Engine (Batas Provinsi, Lahan & CHIRPS)", value=True)
     use_firms = st.checkbox("Tarik Hotspot Live dari NASA FIRMS (VIIRS)", value=True)
     run_btn = st.button("🚀 Jalankan Prediksi Risiko", type="primary", use_container_width=True)
 
@@ -420,40 +473,70 @@ with tab_peta:
         st.info("Silakan muat bundel model `model_v10_6_agnostic_bundle.zip` di sidebar terlebih dahulu.")
     elif run_btn or "hasil_pred" in st.session_state:
         if run_btn:
-            with st.spinner(f"Membangun grid 0.05° untuk {wilayah} & menghitung 55 fitur..."):
-                grid_df = buat_grid_wilayah(*bbox, step=0.05)
+            with st.spinner(f"Memproses grid daratan asli untuk {wilayah} & menghitung 55 fitur..."):
+                grid_df, stat_df, cuaca_df = None, None, None
+                ok_gee, msg_gee = init_gee() if use_gee else (False, "GEE dimatikan.")
 
-                cuaca_df = None
-                if use_gee:
-                    ok_gee, msg_gee = init_gee()
+                # 1. Siapkan Grid Daratan & Fitur Statis (Prioritas: File Lokal untuk Riau, else GEE)
+                if wilayah == "Riau":
+                    local_grid, local_stat = load_local_riau_static("data")
+                    if local_grid is not None:
+                        grid_df, stat_df = local_grid, local_stat
+                        st.toast("Memakai grid & fitur lahan asli lokal untuk Riau (2.920 sel).")
+
+                if grid_df is None:
                     if ok_gee:
                         try:
-                            cuaca_df = fetch_chirps_gee(grid_df, target_week)
-                            st.toast(f"CHIRPS GEE berhasil ditarik ({len(cuaca_df)} sel).")
+                            grid_df, stat_df = fetch_grid_and_static_gee(wilayah)
+                            st.toast(f"Grid daratan & tutupan lahan {wilayah} ditarik dari GEE ({len(grid_df)} sel).")
                         except Exception as e:
-                            st.warning(f"Gagal menarik CHIRPS GEE, beralih ke mode simulasi: {e}")
+                            st.error(f"Gagal menarik grid poligon {wilayah} dari GEE: {e}")
+                            st.stop()
                     else:
-                        st.warning(f"{msg_gee} — beralih ke mode simulasi cuaca.")
+                        st.error(
+                            f"Untuk memetakan **{wilayah}** secara akurat tanpa titik di laut/negara lain, "
+                            f"aktifkan Google Earth Engine (`gee_service_account` di Streamlit Secrets) "
+                            f"atau letakkan `grid_riau.csv` & `fitur_lokasi.parquet` di folder `data/` untuk Riau.\n\n"
+                            f"Status GEE: {msg_gee}"
+                        )
+                        st.stop()
 
+                # 2. Tarik Cuaca CHIRPS dari GEE (jika aktif)
+                if ok_gee:
+                    try:
+                        cuaca_df = fetch_chirps_gee(grid_df, target_week, f"{wilayah}_{target_week}")
+                        st.toast(f"Curah hujan CHIRPS GEE berhasil ditarik ({len(cuaca_df)} sel).")
+                    except Exception as e:
+                        st.warning(f"CHIRPS GEE gagal ditarik, memakai baseline cuaca netral: {e}")
+
+                # 3. Tarik Hotspot Live NASA FIRMS
                 firms_df = None
                 if use_firms:
                     firms_key = st.secrets.get("NASA_FIRMS_KEY", "")
                     if firms_key:
+                        bbox = (
+                            float(grid_df["lon"].min()),
+                            float(grid_df["lat"].min()),
+                            float(grid_df["lon"].max()),
+                            float(grid_df["lat"].max()),
+                        )
                         try:
                             firms_df = fetch_firms_hotspots(bbox, firms_key, days=10)
-                            st.toast(f"NASA FIRMS berhasil ditarik ({len(firms_df)} titik panas).")
+                            st.toast(f"NASA FIRMS ditarik: {len(firms_df)} titik panas dalam 10 hari terakhir.")
                         except Exception as e:
-                            st.warning(f"Gagal menarik NASA FIRMS, beralih ke mode simulasi: {e}")
+                            st.warning(f"Gagal menarik NASA FIRMS: {e}")
                     else:
-                        st.warning("NASA_FIRMS_KEY belum diatur di Streamlit Secrets — beralih ke mode simulasi.")
+                        st.warning("`NASA_FIRMS_KEY` belum diatur di Streamlit Secrets.")
 
-                df_feat = bangun_fitur_inferensi(
-                    grid_df, target_week, meta["features"], cuaca_df=cuaca_df, firms_df=firms_df
+                # 4. Rakit 55 Fitur Deterministik & Prediksi
+                df_feat = bangun_fitur_bersih(
+                    grid_df, stat_df, target_week, meta["features"],
+                    cuaca_df=cuaca_df, firms_df=firms_df,
                 )
                 X = df_feat[meta["features"]].to_numpy(dtype=np.float32)
                 prob = model.predict_proba(X)[:, 1]
 
-                hasil = df_feat[["sel_id", "lat", "lon", "cnt_lag0", "cnt_sum26", "rain_lag0", "dry_4w", "peat_ml"]].copy()
+                hasil = df_feat[["sel_id", "lat", "lon", "cnt_lag0", "rain_lag0", "dry_4w", "peat_ml"]].copy()
                 hasil["prob_risiko"] = prob
                 hasil = hasil.sort_values("prob_risiko", ascending=False).reset_index(drop=True)
                 hasil["peringkat"] = np.arange(1, len(hasil) + 1)
@@ -475,11 +558,11 @@ with tab_peta:
         # KPI Cards
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("Wilayah Aktif", w_aktif)
-        k2.metric("Total Sel Grid (0.05°)", f"{len(hasil):,}")
+        k2.metric("Sel Daratan (0.05°)", f"{len(hasil):,}")
         k3.metric("Probabilitas Tertinggi", f"{top_df['prob_risiko'].max()*100:.1f}%")
-        k4.metric(f"Rata-Rata Hujan Top-{top_k}", f"{top_df['rain_lag0'].mean():.1f} mm")
+        k4.metric("Hotspot Aktif (10h)", f"{int(hasil['cnt_lag0'].sum()):,} titik")
 
-        # Peta Satelit Interaktif (Google Satellite Hybrid — ala Google Earth)
+        # Peta Satelit Interaktif
         center_lat = float(hasil["lat"].mean())
         center_lon = float(hasil["lon"].mean())
         m = folium.Map(location=[center_lat, center_lon], zoom_start=8, tiles=None)
@@ -505,7 +588,7 @@ with tab_peta:
                     f"<b>Rank #{r.peringkat} — {r.tier_risiko}</b><br>"
                     f"Probabilitas: <b>{r.prob_risiko*100:.2f}%</b><br>"
                     f"Koordinat: ({r.lat:.3f}, {r.lon:.3f})<br>"
-                    f"Hujan 1w: {r.rain_lag0:.1f} mm | Hari Kering 4w: {r.dry_4w:.0f}",
+                    f"Hotspot 10h: {int(r.cnt_lag0)} | Hujan 1w: {r.rain_lag0:.1f} mm",
                     max_width=240,
                 ),
             ).add_to(m)
@@ -513,20 +596,18 @@ with tab_peta:
         folium.LayerControl().add_to(m)
         st_folium(m, width=None, height=540, returned_objects=[])
 
-        # Tombol Download CSV & KML (Google Earth)
+        # Tombol Download CSV & KML
         c_dl1, c_dl2 = st.columns(2)
-        csv_bytes = top_df.to_csv(index=False).encode("utf-8")
         c_dl1.download_button(
             f"⬇️ Download Top-{top_k} Alert (CSV)",
-            data=csv_bytes,
+            data=top_df.to_csv(index=False).encode("utf-8"),
             file_name=f"alert_karhutla_{w_aktif.lower().replace(' ', '_')}_{t_aktif}.csv",
             mime="text/csv",
             use_container_width=True,
         )
-        kml_str = buat_kml_google_earth(top_df, w_aktif, t_aktif)
         c_dl2.download_button(
             f"🌍 Download Top-{top_k} untuk Google Earth (.KML)",
-            data=kml_str.encode("utf-8"),
+            data=buat_kml_google_earth(top_df, w_aktif, t_aktif).encode("utf-8"),
             file_name=f"alert_karhutla_{w_aktif.lower().replace(' ', '_')}_{t_aktif}.kml",
             mime="application/vnd.google-earth.kml+xml",
             use_container_width=True,
@@ -534,12 +615,12 @@ with tab_peta:
 
         st.subheader(f"📋 Daftar Top-{top_k} Sel Risiko Tertinggi ({w_aktif} — {t_aktif})")
         st.dataframe(
-            top_df[["peringkat", "sel_id", "lat", "lon", "prob_risiko", "tier_risiko", "rain_lag0", "dry_4w", "peat_ml"]],
+            top_df[["peringkat", "sel_id", "lat", "lon", "prob_risiko", "tier_risiko", "cnt_lag0", "rain_lag0", "dry_4w", "peat_ml"]],
             use_container_width=True,
             hide_index=True,
         )
     else:
-        st.info("Pilih wilayah dan tanggal target di sidebar, lalu klik **🚀 Jalankan Prediksi Risiko**.")
+        st.info("Pilih provinsi dan tanggal target di sidebar, lalu klik **🚀 Jalankan Prediksi Risiko**.")
 
 with tab_info:
     if meta is not None:
@@ -551,8 +632,7 @@ with tab_info:
 
         if "feat_imp" in extras:
             st.markdown("#### Top-15 Feature Importance (Gain)")
-            top15 = extras["feat_imp"].head(15).set_index("fitur")["gain"]
-            st.bar_chart(top15)
+            st.bar_chart(extras["feat_imp"].head(15).set_index("fitur")["gain"])
 
         if "val_spat" in extras:
             st.markdown("#### Hasil Validasi Spasial (4-Fold Spatial Block CV)")
