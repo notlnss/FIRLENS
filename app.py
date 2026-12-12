@@ -282,8 +282,6 @@ def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
 def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
     """
     Tarik histori hotspot mingguan (104 minggu sebelum target_week) secara kausal via GEE.
-    Menggunakan dummy image 1-band di dalam ImageCollection sebelum .sum() sehingga
-    0-band Image.unmask error tidak pernah terjadi meskipun suatu minggu 0 citra/hotspot.
     """
     obs_end = target_week - timedelta(days=1)
     obs_start_104w = obs_end - timedelta(days=728)
@@ -392,8 +390,7 @@ def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_
 @st.cache_data(ttl=3600)
 def fetch_ground_truth_week_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
     """
-    Tarik deteksi hotspot aktual dari GEE FIRMS pada minggu target [target_week, target_week + 6 hari]
-    untuk menghitung Hit Rate / Recall@K pada tanggal historis (backtest).
+    Tarik deteksi hotspot aktual dari GEE FIRMS pada minggu target [target_week, target_week + 6 hari].
     """
     t_start = target_week
     t_end_excl = target_week + timedelta(days=7)
@@ -435,6 +432,44 @@ def fetch_ground_truth_week_gee(_grid_df: pd.DataFrame, target_week: date, cache
                 "gt_cnt": float(p.get("gt_cnt") or 0.0),
             })
     return pd.DataFrame(recs)
+
+
+def parse_uploaded_gt_csv(uploaded_file, grid_df: pd.DataFrame, target_week: date) -> pd.DataFrame:
+    """
+    Memetakan file CSV hotspot hasil unduhan NASA FIRMS / SiPongi+ ke sel grid terdekat.
+    Otomatis mendeteksi kolom latitude/longitude dan menyaring tanggal target_week s.d. target_week+6
+    jika kolom tanggal (acq_date / tanggal / date) tersedia.
+    """
+    raw_df = pd.read_csv(uploaded_file)
+    cols_lower = {c.lower().strip(): c for c in raw_df.columns}
+
+    lat_col = next((cols_lower[k] for k in ["latitude", "lat", "lintang", "y"] if k in cols_lower), None)
+    lon_col = next((cols_lower[k] for k in ["longitude", "lon", "long", "bujur", "x"] if k in cols_lower), None)
+    if lat_col is None or lon_col is None:
+        raise ValueError("Kolom koordinat (`latitude`/`longitude` atau `lat`/`lon`) tidak ditemukan pada CSV.")
+
+    date_col = next((cols_lower[k] for k in ["acq_date", "date", "tanggal", "tgl"] if k in cols_lower), None)
+    if date_col is not None:
+        parsed_dates = pd.to_datetime(raw_df[date_col], errors="coerce").dt.date
+        t_end = target_week + timedelta(days=6)
+        in_window = (parsed_dates >= target_week) & (parsed_dates <= t_end)
+        if in_window.sum() > 0:
+            raw_df = raw_df.loc[in_window].copy()
+
+    coords = raw_df[[lat_col, lon_col]].apply(pd.to_numeric, errors="coerce").dropna().to_numpy()
+    gt_cnt = np.zeros(len(grid_df), dtype=np.float32)
+
+    if len(coords) > 0:
+        tree = cKDTree(grid_df[["lat", "lon"]].to_numpy())
+        dists, idxs = tree.query(coords, k=1)
+        valid = dists <= 0.045
+        for idx in idxs[valid]:
+            gt_cnt[idx] += 1.0
+
+    return pd.DataFrame({
+        "sel_id": grid_df["sel_id"].to_numpy(),
+        "gt_cnt": gt_cnt,
+    })
 
 
 @st.cache_data(ttl=3600)
@@ -645,7 +680,7 @@ def buat_kml_google_earth(df_top: pd.DataFrame, nama_wilayah: str, target_week: 
 st.title("🔥 FIRLENS — Karhutla Heatmap & Early Warning (v10.6)")
 st.caption(
     "Model XGBoost *Location-Agnostic* (55 fitur lengkap + histori GEE FIRMS, bebas *data leakage*) dengan "
-    "**Polygon Masking Daratan**, **Google Earth Engine (WorldCover, SRTM, CHIRPS, FIRMS)**, dan **Hit Rate / Backtest**."
+    "**Polygon Masking Daratan**, **Google Earth Engine**, dan **Evaluasi Hit Rate (Exact & Radius Tetangga)**."
 )
 
 with st.sidebar:
@@ -672,11 +707,34 @@ with st.sidebar:
     top_k = st.slider("Jumlah Sel Peringatan Dini (Top-K)", min_value=25, max_value=200, value=100, step=25)
 
     st.divider()
-    st.subheader("🛰️ Sumber Data, Histori & Evaluasi")
+    st.subheader("🛰️ Sumber Data & Histori")
     use_gee = st.checkbox("Gunakan GEE (Batas Provinsi, Lahan & CHIRPS)", value=True)
     use_hist_gee = st.checkbox("Tarik Fitur Histori Hotspot dari GEE (Lag1..3, Sum26 & EWMA)", value=True)
-    use_firms = st.checkbox("Tarik Hotspot Live dari NASA FIRMS (5 hari terakhir)", value=(target_week >= date.today() - timedelta(days=5)))
-    eval_gt_gee = st.checkbox("Hitung Hit Rate / Recall@K vs Ground Truth GEE (khusus tanggal lampau)", value=True)
+    is_recent_target = target_week >= (date.today() - timedelta(days=5))
+    use_firms = st.checkbox(
+        "Tarik Hotspot Live dari NASA FIRMS (5 hari terakhir)",
+        value=is_recent_target,
+        help="Otomatis nonaktif untuk tanggal historis agar tidak mencampur data masa kini ke backtest masa lalu.",
+    )
+
+    st.divider()
+    st.subheader("🎯 Evaluasi Ground Truth (Backtest)")
+    gt_source = st.radio(
+        "Sumber Ground Truth Minggu Target",
+        ["Otomatis dari GEE FIRMS (tanggal lampau)", "Upload CSV Hotspot (NASA FIRMS / SiPongi+)", "Nonaktif"],
+        index=0,
+    )
+    uploaded_gt_csv = None
+    if gt_source == "Upload CSV Hotspot (NASA FIRMS / SiPongi+)":
+        uploaded_gt_csv = st.file_uploader(
+            "Upload CSV Hotspot (kolom `latitude`, `longitude`, opsional `acq_date`)",
+            type=["csv"],
+        )
+    neighbor_tol = st.checkbox(
+        "Hitung juga Hit Rate dengan Toleransi 1 Sel Tetangga (~5.5 km)",
+        value=True,
+    )
+
     run_btn = st.button("🚀 Jalankan Prediksi Risiko", type="primary", use_container_width=True)
 
 tab_peta, tab_info = st.tabs(["🗺️ Peta Risiko & Hit Rate", "📊 Evaluasi & Info Model v10.6"])
@@ -688,7 +746,8 @@ with tab_peta:
         if run_btn:
             with st.spinner(f"Memproses grid daratan asli untuk {wilayah}, histori GEE & 55 fitur..."):
                 grid_df, stat_df, cuaca_df, hist_df, gt_df = None, None, None, None, None
-                ok_gee, msg_gee = init_gee() if (use_gee or use_hist_gee or eval_gt_gee) else (False, "GEE dimatikan.")
+                need_gee = use_gee or use_hist_gee or (gt_source == "Otomatis dari GEE FIRMS (tanggal lampau)")
+                ok_gee, msg_gee = init_gee() if need_gee else (False, "GEE dimatikan.")
 
                 if wilayah == "Riau":
                     local_grid, local_stat = load_local_riau_static("data")
@@ -753,20 +812,34 @@ with tab_peta:
                 prob = model.predict_proba(X)[:, 1]
 
                 hasil = df_feat[[
-                    "sel_id", "lat", "lon", "cnt_lag0", "cnt_sum26",
+                    "sel_id", "i_lat", "i_lon", "lat", "lon", "cnt_lag0", "cnt_sum26",
                     "weeks_since", "hist_rate_ewma", "rain_lag0", "dry_4w", "peat_ml"
                 ]].copy()
                 hasil["prob_risiko"] = prob
 
-                # Tarik Ground Truth aktual minggu target jika tanggal sudah lewat & centang aktif
+                # Muat Ground Truth sesuai pilihan user
                 has_gt = False
-                if eval_gt_gee and ok_gee and (target_week + timedelta(days=6) < date.today()):
-                    try:
-                        gt_df = fetch_ground_truth_week_gee(grid_df, target_week, f"gt_{wilayah}_{target_week}")
-                        hasil = hasil.merge(gt_df, on="sel_id", how="left").fillna({"gt_cnt": 0.0})
-                        has_gt = True
-                    except Exception as e:
-                        st.warning(f"Ground truth GEE minggu target gagal ditarik: {e}")
+                gt_label_src = ""
+                if gt_source == "Upload CSV Hotspot (NASA FIRMS / SiPongi+)":
+                    if uploaded_gt_csv is not None:
+                        try:
+                            gt_df = parse_uploaded_gt_csv(uploaded_gt_csv, grid_df, target_week)
+                            hasil = hasil.merge(gt_df, on="sel_id", how="left").fillna({"gt_cnt": 0.0})
+                            has_gt = True
+                            gt_label_src = "CSV Upload"
+                        except Exception as e:
+                            st.error(f"Gagal membaca CSV ground truth: {e}")
+                    else:
+                        st.warning("Silakan unggah file CSV hotspot pada menu Ground Truth di sidebar.")
+                elif gt_source == "Otomatis dari GEE FIRMS (tanggal lampau)":
+                    if ok_gee and (target_week + timedelta(days=6) < date.today()):
+                        try:
+                            gt_df = fetch_ground_truth_week_gee(grid_df, target_week, f"gt_{wilayah}_{target_week}")
+                            hasil = hasil.merge(gt_df, on="sel_id", how="left").fillna({"gt_cnt": 0.0})
+                            has_gt = True
+                            gt_label_src = "GEE FIRMS"
+                        except Exception as e:
+                            st.warning(f"Ground truth GEE minggu target gagal ditarik: {e}")
 
                 if not has_gt:
                     hasil["gt_cnt"] = np.nan
@@ -783,11 +856,13 @@ with tab_peta:
                 st.session_state["wilayah_aktif"] = wilayah
                 st.session_state["target_aktif"] = target_week
                 st.session_state["has_gt"] = has_gt
+                st.session_state["gt_label_src"] = gt_label_src
 
         hasil = st.session_state["hasil_pred"]
         w_aktif = st.session_state["wilayah_aktif"]
         t_aktif = st.session_state["target_aktif"]
         has_gt = st.session_state.get("has_gt", False)
+        gt_label_src = st.session_state.get("gt_label_src", "")
         top_df = hasil.head(top_k)
 
         # KPI Utama
@@ -797,44 +872,68 @@ with tab_peta:
         k3.metric("Probabilitas Tertinggi", f"{top_df['prob_risiko'].max()*100:.1f}%")
         k4.metric("Hotspot Input (Lag0)", f"{int(hasil['cnt_lag0'].sum()):,} titik")
 
-        # Panel Hit Rate / Backtest jika tanggal lampau & GT tersedia
+        # Panel Hit Rate / Backtest jika GT tersedia
         if has_gt:
             gt_aktif_mask = hasil["gt_cnt"] > 0
             total_sel_terbakar = int(gt_aktif_mask.sum())
             total_titik_gt = int(hasil["gt_cnt"].sum())
 
-            hit_sel_topk = int((top_df["gt_cnt"] > 0).sum())
-            hit_titik_topk = int(top_df["gt_cnt"].sum())
+            # Exact cell match
+            hit_sel_exact = int((top_df["gt_cnt"] > 0).sum())
+            hit_titik_exact = int(top_df["gt_cnt"].sum())
 
-            precision_k = (hit_sel_topk / float(top_k)) * 100.0
-            recall_sel_k = (hit_sel_topk / float(total_sel_terbakar) * 100.0) if total_sel_terbakar > 0 else 0.0
-            recall_titik_k = (hit_titik_topk / float(total_titik_gt) * 100.0) if total_titik_gt > 0 else 0.0
+            # Toleransi 1 sel tetangga (3x3 grid Chebyshev <= 1)
+            gt_cells_df = hasil.loc[gt_aktif_mask, ["i_lat", "i_lon", "gt_cnt"]]
+            top_coords_set = set(zip(top_df["i_lat"], top_df["i_lon"]))
+            top_nb_set = {
+                (ilat + di, ilon + dj)
+                for (ilat, ilon) in top_coords_set
+                for di in (-1, 0, 1)
+                for dj in (-1, 0, 1)
+            }
+            gt_in_nb = gt_cells_df.apply(lambda r: (r["i_lat"], r["i_lon"]) in top_nb_set, axis=1) if len(gt_cells_df) > 0 else pd.Series(dtype=bool)
+            hit_sel_nb = int(gt_in_nb.sum()) if len(gt_in_nb) > 0 else 0
+            hit_titik_nb = int(gt_cells_df.loc[gt_in_nb, "gt_cnt"].sum()) if len(gt_in_nb) > 0 else 0
+
+            recall_exact = (hit_sel_exact / float(total_sel_terbakar) * 100.0) if total_sel_terbakar > 0 else 0.0
+            recall_nb = (hit_sel_nb / float(total_sel_terbakar) * 100.0) if total_sel_terbakar > 0 else 0.0
+            capture_titik = (
+                (hit_titik_nb if neighbor_tol else hit_titik_exact) / float(total_titik_gt) * 100.0
+                if total_titik_gt > 0 else 0.0
+            )
+            precision_k = (hit_sel_exact / float(top_k)) * 100.0
             baseline_random = (total_sel_terbakar / float(len(hasil))) * 100.0
             lift_k = (precision_k / baseline_random) if baseline_random > 0 else 0.0
 
-            st.subheader(f"🎯 Evaluasi Hit Rate / Backtest Minggu Target ({t_aktif} s.d. {t_aktif + timedelta(days=6)})")
+            st.subheader(f"🎯 Evaluasi Hit Rate ({t_aktif} s.d. {t_aktif + timedelta(days=6)} — Sumber: {gt_label_src})")
             h1, h2, h3, h4 = st.columns(4)
             h1.metric(
-                f"Hit Sel di Top-{top_k}",
-                f"{hit_sel_topk} / {top_k} sel",
-                delta=f"Precision@{top_k}: {precision_k:.1f}%",
+                f"Hit Sel Exact (Top-{top_k})",
+                f"{hit_sel_exact} / {total_sel_terbakar} sel aktif",
+                delta=f"Recall Exact: {recall_exact:.1f}% | Prec@{top_k}: {precision_k:.1f}%",
             )
             h2.metric(
-                f"Recall Sel Terbakar (Top-{top_k})",
-                f"{recall_sel_k:.1f}%",
-                delta=f"{hit_sel_topk} dari {total_sel_terbakar} sel aktif",
+                f"Hit Radius 1 Sel (~5.5 km)",
+                f"{hit_sel_nb} / {total_sel_terbakar} sel aktif" if neighbor_tol else "Nonaktif",
+                delta=f"Recall 3x3: {recall_nb:.1f}%" if neighbor_tol else None,
             )
             h3.metric(
-                f"Capture Titik Hotspot (Top-{top_k})",
-                f"{recall_titik_k:.1f}%",
-                delta=f"{hit_titik_topk} dari {total_titik_gt} deteksi",
+                f"Capture Titik Hotspot",
+                f"{capture_titik:.1f}%",
+                delta=f"{hit_titik_nb if neighbor_tol else hit_titik_exact} dari {total_titik_gt} deteksi",
             )
             h4.metric(
-                f"Lift vs Acak (Top-{top_k})",
+                f"Lift Exact vs Acak",
                 f"{lift_k:.1f}x",
                 delta=f"Baseline acak: {baseline_random:.2f}%",
             )
-        elif eval_gt_gee and (t_aktif + timedelta(days=6) >= date.today()):
+            if gt_label_src == "GEE FIRMS" and total_sel_terbakar <= 3:
+                st.info(
+                    "💡 Koleksi `FIRMS` di GEE hanya mencatat sedikit sel aktif pada minggu ini. "
+                    "Untuk evaluasi lebih lengkap pada tahun 2024–2026, pilih **Upload CSV Hotspot (NASA FIRMS / SiPongi+)** "
+                    "di sidebar dan unggah file CSV *hotspot* yang diunduh langsung dari portal NASA FIRMS atau SiPongi+."
+                )
+        elif gt_source == "Otomatis dari GEE FIRMS (tanggal lampau)" and (t_aktif + timedelta(days=6) >= date.today()):
             st.info(
                 f"ℹ️ Minggu target **{t_aktif} s.d. {t_aktif + timedelta(days=6)}** belum selesai sepenuhnya, "
                 "sehingga *Hit Rate* aktual baru bisa dihitung setelah periode 7 hari target berakhir."
@@ -876,24 +975,32 @@ with tab_peta:
                 ),
             ).add_to(fg_pred)
 
-        # Layer Ground Truth Aktual (jika backtest)
+        # Layer Ground Truth Aktual
         if has_gt:
             fg_gt = folium.FeatureGroup(name="Ground Truth Hotspot Aktual (Biru)").add_to(m)
             gt_cells = hasil[hasil["gt_cnt"] > 0]
+            top_nb_set_map = {
+                (ilat + di, ilon + dj)
+                for (ilat, ilon) in zip(top_df["i_lat"], top_df["i_lon"])
+                for di in (-1, 0, 1)
+                for dj in (-1, 0, 1)
+            }
             for r in gt_cells.itertuples():
-                is_hit = r.peringkat <= top_k
+                is_exact = r.peringkat <= top_k
+                is_near = (r.i_lat, r.i_lon) in top_nb_set_map
+                status_txt = "✅ HIT (Exact)" if is_exact else ("🟡 HIT (Tetangga 3x3)" if is_near else "❌ MISS")
                 folium.CircleMarker(
                     location=[r.lat, r.lon],
-                    radius=4,
-                    color="#00e5ff" if is_hit else "#3b82f6",
+                    radius=4.5,
+                    color="#00e5ff" if (is_exact or is_near) else "#3b82f6",
                     fill=True,
-                    fill_color="#00e5ff" if is_hit else "#3b82f6",
+                    fill_color="#00e5ff" if (is_exact or is_near) else "#3b82f6",
                     fill_opacity=0.9,
                     popup=folium.Popup(
-                        f"<b>{'✅ HIT' if is_hit else '❌ MISS'} (Rank #{r.peringkat})</b><br>"
+                        f"<b>{status_txt} — Rank #{r.peringkat}</b><br>"
                         f"Deteksi Aktual: {int(r.gt_cnt)}<br>"
                         f"Probabilitas Model: {r.prob_risiko*100:.2f}%",
-                        max_width=230,
+                        max_width=240,
                     ),
                 ).add_to(fg_gt)
 
@@ -901,7 +1008,7 @@ with tab_peta:
         st_folium(m, width=None, height=540, returned_objects=[])
         st.caption(
             "Legenda: 🔴 **Merah** = Peringkat #1–50 (Kritis) | 🟠 **Oranye** = Peringkat #51–100 (Tinggi) | "
-            "🟡 **Kuning** = Peringkat >100 | 🔵 **Biru/Cyan** = Ground Truth Hotspot Aktual (mode backtest)."
+            "🟡 **Kuning** = Peringkat >100 | 🔵 **Biru/Cyan** = Ground Truth Hotspot Aktual."
         )
 
         # Tombol Download CSV & KML
