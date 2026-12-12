@@ -117,7 +117,6 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     """
     Membuat grid 0.05 derajat (~5.5 km) yang HANYA berada di dalam poligon daratan provinsi
     (bebas laut & negara tetangga) + mengekstrak tutupan lahan (WorldCover) & elevasi (SRTM).
-    Menggunakan sampleRegions() pada titik grid agar aman dari batas 65536 piksel reduceResolution().
     """
     gaul_name = PROVINSI_GAUL[nama_provinsi]
     region = (
@@ -282,8 +281,9 @@ def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
 @st.cache_data(ttl=3600)
 def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
     """
-    Tarik histori hotspot mingguan (104 minggu sebelum target_week) secara kausal via GEE
-    menggunakan agregasi ee.Image per minggu (aman dari limit 5000 vektor/fitur dan band kosong).
+    Tarik histori hotspot mingguan (104 minggu sebelum target_week) secara kausal via GEE.
+    Menggunakan dummy image 1-band di dalam ImageCollection sebelum .sum() sehingga
+    0-band Image.unmask error tidak pernah terjadi meskipun suatu minggu 0 citra/hotspot.
     """
     obs_end = target_week - timedelta(days=1)
     obs_start_104w = obs_end - timedelta(days=728)
@@ -302,21 +302,20 @@ def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_
         .select("T21")
     )
 
-    # Buat 104 jendela mingguan mundur dari obs_end (w = 0 adalah 7 hari terakhir sebelum target_week)
+    zero_band = ee.Image.constant(0).rename("det")
+
     week_images = []
     for w in range(104):
         w_end = obs_end - timedelta(days=w * 7)
         w_start = w_end - timedelta(days=6)
-        sub_ic = firms_ic.filterDate(str(w_start), str(w_end + timedelta(days=1)))
-        cnt_img = (
-            ee.Image(0)
-            .byte()
-            .add(sub_ic.map(lambda img: img.gt(0).unmask(0)).sum().unmask(0))
-            .rename(f"w_{w}")
+        sub_ic = (
+            firms_ic.filterDate(str(w_start), str(w_end + timedelta(days=1)))
+            .map(lambda img: img.gt(0).rename("det"))
         )
+        safe_ic = sub_ic.merge(ee.ImageCollection([zero_band]))
+        cnt_img = safe_ic.sum().rename(f"w_{w}")
         week_images.append(cnt_img)
 
-    # Tarik per blok 26 minggu agar payload GEE tetap ringan dan cepat
     n_cells = len(_grid_df)
     week_vals = {w: np.zeros(n_cells, dtype=np.float32) for w in range(104)}
     id_to_pos = {int(r.sel_id): idx for idx, r in enumerate(_grid_df.itertuples())}
@@ -391,6 +390,54 @@ def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_
 
 
 @st.cache_data(ttl=3600)
+def fetch_ground_truth_week_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
+    """
+    Tarik deteksi hotspot aktual dari GEE FIRMS pada minggu target [target_week, target_week + 6 hari]
+    untuk menghitung Hit Rate / Recall@K pada tanggal historis (backtest).
+    """
+    t_start = target_week
+    t_end_excl = target_week + timedelta(days=7)
+
+    bbox = ee.Geometry.Rectangle([
+        float(_grid_df["lon"].min()) - 0.1,
+        float(_grid_df["lat"].min()) - 0.1,
+        float(_grid_df["lon"].max()) + 0.1,
+        float(_grid_df["lat"].max()) + 0.1,
+    ])
+
+    zero_band = ee.Image.constant(0).rename("gt_det")
+    sub_ic = (
+        ee.ImageCollection("FIRMS")
+        .filterBounds(bbox)
+        .filterDate(str(t_start), str(t_end_excl))
+        .select("T21")
+        .map(lambda img: img.gt(0).rename("gt_det"))
+    )
+    gt_img = sub_ic.merge(ee.ImageCollection([zero_band])).sum().rename("gt_cnt")
+
+    pts = [
+        ee.Feature(ee.Geometry.Point([r.lon, r.lat]), {"sel_id": int(r.sel_id)})
+        for r in _grid_df.itertuples()
+    ]
+    sampled = gt_img.sampleRegions(
+        collection=ee.FeatureCollection(pts),
+        scale=5550,
+        tileScale=8,
+        geometries=False,
+    ).getInfo()
+
+    recs = []
+    for f in sampled.get("features", []):
+        p = f.get("properties", {})
+        if "sel_id" in p:
+            recs.append({
+                "sel_id": int(p["sel_id"]),
+                "gt_cnt": float(p.get("gt_cnt") or 0.0),
+            })
+    return pd.DataFrame(recs)
+
+
+@st.cache_data(ttl=3600)
 def fetch_firms_hotspots(bbox: tuple, map_key: str, days: int = 5):
     """Tarik hotspot VIIRS terbaru dari S-NPP, NOAA-20, dan NOAA-21 (rentang 1..5 hari, cache 1 jam)."""
     days_valid = int(np.clip(days, 1, 5))
@@ -459,7 +506,6 @@ def bangun_fitur_bersih(
         df["rain_13w"] = 455.0
         df["dry_4w"] = 12.0
 
-    # Gabungkan fitur histori GEE bila tersedia
     if hist_df is not None and len(hist_df) > 0:
         df = df.merge(hist_df, on="sel_id", how="left").fillna(0.0)
     else:
@@ -476,7 +522,6 @@ def bangun_fitur_bersih(
         df["hist_rate_104w"] = 0.0
         df["hist_rate_ewma"] = 0.0
 
-    # Hotspot live (5 hari terakhir) dari NASA FIRMS API
     live_cnt = np.zeros(n_cells, dtype=np.float32)
     if firms_df is not None and len(firms_df) > 0:
         tree = cKDTree(df[["lat", "lon"]].to_numpy())
@@ -485,11 +530,9 @@ def bangun_fitur_bersih(
         for idx in idxs[valid]:
             live_cnt[idx] += 1.0
 
-    # Gunakan live_cnt jika ada hotspot live, jika tidak pakai histori lag0 dari GEE
     cnt_lag0 = np.maximum(live_cnt, df["hist_cnt_lag0"].to_numpy(dtype=np.float32))
     df["cnt_lag0"] = cnt_lag0
 
-    # Sesuaikan akumulasi dan weeks_since bila ada hotspot aktif baru
     hist_sum4_prev = np.maximum(
         0.0,
         df["hist_cnt_sum4"].to_numpy(dtype=np.float32) - df["hist_cnt_lag0"].to_numpy(dtype=np.float32),
@@ -500,7 +543,6 @@ def bangun_fitur_bersih(
     df["cnt_sum26"] = np.maximum(df["cnt_sum26"].to_numpy(dtype=np.float32), df["cnt_sum13"].to_numpy(dtype=np.float32))
     df["weeks_since"] = np.where(cnt_lag0 > 0, 1.0, df["weeks_since"].to_numpy(dtype=np.float32))
 
-    # Jika belum ada rate historis dari GEE namun ada titik aktif, beri baseline kecil yang wajar
     df["hist_rate_2016"] = np.where(
         df["hist_rate_2016"] > 0, df["hist_rate_2016"], np.where(cnt_lag0 > 0, 0.05, 0.0)
     )
@@ -511,7 +553,6 @@ def bangun_fitur_bersih(
         df["hist_rate_ewma"] > 0, df["hist_rate_ewma"], df["hist_rate_2016"]
     )
 
-    # Fitur Spasial & Tetangga (3x3 dan 5x5)
     cnt_lag1 = df["cnt_lag1"].to_numpy(dtype=np.float32)
     df["nb_lag0"] = W1_sum @ cnt_lag0
     df["nb_lag1"] = W1_sum @ cnt_lag1
@@ -533,7 +574,6 @@ def bangun_fitur_bersih(
             nb1_max[i] = s26[nbs].max()
     df["nb1_sum26_max"] = nb1_max
 
-    # Jarak ke sel aktif terdekat (km)
     coords_km = np.column_stack([
         df["lat"].to_numpy() * 110.574,
         df["lon"].to_numpy() * 111.320 * np.cos(np.radians(df["lat"].mean())),
@@ -545,7 +585,6 @@ def bangun_fitur_bersih(
     else:
         df["dist_aktif_lag0_km"] = 250.0
 
-    # Konteks lahan tetangga & interaksi
     df["nb1_wc_tree"] = W1_mean @ df["wc_tree"].to_numpy(dtype=np.float32)
     df["nb1_wc_crop"] = W1_mean @ df["wc_crop"].to_numpy(dtype=np.float32)
     df["nb1_peat_ml"] = W1_mean @ df["peat_ml"].to_numpy(dtype=np.float32)
@@ -553,12 +592,10 @@ def bangun_fitur_bersih(
     df["edge_tree_crop"] = df["wc_tree"] * df["wc_crop"]
     df["peat_x_shrub"] = df["peat_ml"] * df["wc_shrub"]
 
-    # Musiman
     woy = float(target_week.isocalendar()[1])
     df["sin_woy"] = math.sin(2 * math.pi * woy / 52.1775)
     df["cos_woy"] = math.cos(2 * math.pi * woy / 52.1775)
 
-    # Fitur regional ternormalisasi (v10.6 location-agnostic)
     df["reg_cnt_per_cell_lag0"] = float(cnt_lag0.sum()) / float(n_cells)
     df["reg_act_rate_lag0"] = float((cnt_lag0 > 0).sum()) / float(n_cells)
     df["reg_cnt_per_cell_sum4"] = float(df["cnt_sum4"].sum()) / float(n_cells)
@@ -608,7 +645,7 @@ def buat_kml_google_earth(df_top: pd.DataFrame, nama_wilayah: str, target_week: 
 st.title("🔥 FIRLENS — Karhutla Heatmap & Early Warning (v10.6)")
 st.caption(
     "Model XGBoost *Location-Agnostic* (55 fitur lengkap + histori GEE FIRMS, bebas *data leakage*) dengan "
-    "**Polygon Masking Daratan**, **Google Earth Engine (WorldCover, SRTM, CHIRPS, FIRMS)**, dan **NASA FIRMS Live**."
+    "**Polygon Masking Daratan**, **Google Earth Engine (WorldCover, SRTM, CHIRPS, FIRMS)**, dan **Hit Rate / Backtest**."
 )
 
 with st.sidebar:
@@ -635,13 +672,14 @@ with st.sidebar:
     top_k = st.slider("Jumlah Sel Peringatan Dini (Top-K)", min_value=25, max_value=200, value=100, step=25)
 
     st.divider()
-    st.subheader("🛰️ Sumber Data & Histori")
+    st.subheader("🛰️ Sumber Data, Histori & Evaluasi")
     use_gee = st.checkbox("Gunakan GEE (Batas Provinsi, Lahan & CHIRPS)", value=True)
     use_hist_gee = st.checkbox("Tarik Fitur Histori Hotspot dari GEE (Lag1..3, Sum26 & EWMA)", value=True)
-    use_firms = st.checkbox("Tarik Hotspot Live dari NASA FIRMS (VIIRS S-NPP, NOAA-20 & 21)", value=True)
+    use_firms = st.checkbox("Tarik Hotspot Live dari NASA FIRMS (5 hari terakhir)", value=(target_week >= date.today() - timedelta(days=5)))
+    eval_gt_gee = st.checkbox("Hitung Hit Rate / Recall@K vs Ground Truth GEE (khusus tanggal lampau)", value=True)
     run_btn = st.button("🚀 Jalankan Prediksi Risiko", type="primary", use_container_width=True)
 
-tab_peta, tab_info = st.tabs(["🗺️ Peta Risiko & Peringatan Dini", "📊 Evaluasi & Info Model v10.6"])
+tab_peta, tab_info = st.tabs(["🗺️ Peta Risiko & Hit Rate", "📊 Evaluasi & Info Model v10.6"])
 
 with tab_peta:
     if model is None:
@@ -649,8 +687,8 @@ with tab_peta:
     elif run_btn or "hasil_pred" in st.session_state:
         if run_btn:
             with st.spinner(f"Memproses grid daratan asli untuk {wilayah}, histori GEE & 55 fitur..."):
-                grid_df, stat_df, cuaca_df, hist_df = None, None, None, None
-                ok_gee, msg_gee = init_gee() if (use_gee or use_hist_gee) else (False, "GEE dimatikan.")
+                grid_df, stat_df, cuaca_df, hist_df, gt_df = None, None, None, None, None
+                ok_gee, msg_gee = init_gee() if (use_gee or use_hist_gee or eval_gt_gee) else (False, "GEE dimatikan.")
 
                 if wilayah == "Riau":
                     local_grid, local_stat = load_local_riau_static("data")
@@ -719,6 +757,20 @@ with tab_peta:
                     "weeks_since", "hist_rate_ewma", "rain_lag0", "dry_4w", "peat_ml"
                 ]].copy()
                 hasil["prob_risiko"] = prob
+
+                # Tarik Ground Truth aktual minggu target jika tanggal sudah lewat & centang aktif
+                has_gt = False
+                if eval_gt_gee and ok_gee and (target_week + timedelta(days=6) < date.today()):
+                    try:
+                        gt_df = fetch_ground_truth_week_gee(grid_df, target_week, f"gt_{wilayah}_{target_week}")
+                        hasil = hasil.merge(gt_df, on="sel_id", how="left").fillna({"gt_cnt": 0.0})
+                        has_gt = True
+                    except Exception as e:
+                        st.warning(f"Ground truth GEE minggu target gagal ditarik: {e}")
+
+                if not has_gt:
+                    hasil["gt_cnt"] = np.nan
+
                 hasil = hasil.sort_values("prob_risiko", ascending=False).reset_index(drop=True)
                 hasil["peringkat"] = np.arange(1, len(hasil) + 1)
                 hasil["tier_risiko"] = np.where(
@@ -730,18 +782,65 @@ with tab_peta:
                 st.session_state["hasil_pred"] = hasil
                 st.session_state["wilayah_aktif"] = wilayah
                 st.session_state["target_aktif"] = target_week
+                st.session_state["has_gt"] = has_gt
 
         hasil = st.session_state["hasil_pred"]
         w_aktif = st.session_state["wilayah_aktif"]
         t_aktif = st.session_state["target_aktif"]
+        has_gt = st.session_state.get("has_gt", False)
         top_df = hasil.head(top_k)
 
+        # KPI Utama
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("Wilayah Aktif", w_aktif)
         k2.metric("Sel Daratan (0.05°)", f"{len(hasil):,}")
         k3.metric("Probabilitas Tertinggi", f"{top_df['prob_risiko'].max()*100:.1f}%")
-        k4.metric("Hotspot Aktif (5h)", f"{int(hasil['cnt_lag0'].sum()):,} titik")
+        k4.metric("Hotspot Input (Lag0)", f"{int(hasil['cnt_lag0'].sum()):,} titik")
 
+        # Panel Hit Rate / Backtest jika tanggal lampau & GT tersedia
+        if has_gt:
+            gt_aktif_mask = hasil["gt_cnt"] > 0
+            total_sel_terbakar = int(gt_aktif_mask.sum())
+            total_titik_gt = int(hasil["gt_cnt"].sum())
+
+            hit_sel_topk = int((top_df["gt_cnt"] > 0).sum())
+            hit_titik_topk = int(top_df["gt_cnt"].sum())
+
+            precision_k = (hit_sel_topk / float(top_k)) * 100.0
+            recall_sel_k = (hit_sel_topk / float(total_sel_terbakar) * 100.0) if total_sel_terbakar > 0 else 0.0
+            recall_titik_k = (hit_titik_topk / float(total_titik_gt) * 100.0) if total_titik_gt > 0 else 0.0
+            baseline_random = (total_sel_terbakar / float(len(hasil))) * 100.0
+            lift_k = (precision_k / baseline_random) if baseline_random > 0 else 0.0
+
+            st.subheader(f"🎯 Evaluasi Hit Rate / Backtest Minggu Target ({t_aktif} s.d. {t_aktif + timedelta(days=6)})")
+            h1, h2, h3, h4 = st.columns(4)
+            h1.metric(
+                f"Hit Sel di Top-{top_k}",
+                f"{hit_sel_topk} / {top_k} sel",
+                delta=f"Precision@{top_k}: {precision_k:.1f}%",
+            )
+            h2.metric(
+                f"Recall Sel Terbakar (Top-{top_k})",
+                f"{recall_sel_k:.1f}%",
+                delta=f"{hit_sel_topk} dari {total_sel_terbakar} sel aktif",
+            )
+            h3.metric(
+                f"Capture Titik Hotspot (Top-{top_k})",
+                f"{recall_titik_k:.1f}%",
+                delta=f"{hit_titik_topk} dari {total_titik_gt} deteksi",
+            )
+            h4.metric(
+                f"Lift vs Acak (Top-{top_k})",
+                f"{lift_k:.1f}x",
+                delta=f"Baseline acak: {baseline_random:.2f}%",
+            )
+        elif eval_gt_gee and (t_aktif + timedelta(days=6) >= date.today()):
+            st.info(
+                f"ℹ️ Minggu target **{t_aktif} s.d. {t_aktif + timedelta(days=6)}** belum selesai sepenuhnya, "
+                "sehingga *Hit Rate* aktual baru bisa dihitung setelah periode 7 hari target berakhir."
+            )
+
+        # Peta Satelit Interaktif
         center_lat = float(hasil["lat"].mean())
         center_lon = float(hasil["lon"].mean())
         m = folium.Map(location=[center_lat, center_lon], zoom_start=8, tiles=None)
@@ -754,11 +853,14 @@ with tab_peta:
         ).add_to(m)
         folium.TileLayer("OpenStreetMap", name="OpenStreetMap").add_to(m)
 
+        # Layer Top-K Prediksi
+        fg_pred = folium.FeatureGroup(name=f"Prediksi Top-{top_k} (Merah/Oranye)").add_to(m)
         for r in top_df.itertuples():
             warna = "#d7191c" if r.peringkat <= 50 else ("#fdae61" if r.peringkat <= 100 else "#ffffbf")
+            gt_info = f"<br><b>Aktual Minggu Target:</b> {int(r.gt_cnt)} deteksi" if has_gt else ""
             folium.CircleMarker(
                 location=[r.lat, r.lon],
-                radius=6 if r.peringkat <= 50 else 4.5,
+                radius=6.5 if r.peringkat <= 50 else 5,
                 color=warna,
                 fill=True,
                 fill_color=warna,
@@ -768,14 +870,41 @@ with tab_peta:
                     f"Probabilitas: <b>{r.prob_risiko*100:.2f}%</b><br>"
                     f"Koordinat: ({r.lat:.3f}, {r.lon:.3f})<br>"
                     f"Hotspot Lag0: {int(r.cnt_lag0)} | Sum26w: {int(r.cnt_sum26)}<br>"
-                    f"EWMA Hist: {r.hist_rate_ewma:.3f} | Hujan 1w: {r.rain_lag0:.1f} mm",
-                    max_width=260,
+                    f"EWMA Hist: {r.hist_rate_ewma:.3f} | Hujan 1w: {r.rain_lag0:.1f} mm"
+                    f"{gt_info}",
+                    max_width=270,
                 ),
-            ).add_to(m)
+            ).add_to(fg_pred)
+
+        # Layer Ground Truth Aktual (jika backtest)
+        if has_gt:
+            fg_gt = folium.FeatureGroup(name="Ground Truth Hotspot Aktual (Biru)").add_to(m)
+            gt_cells = hasil[hasil["gt_cnt"] > 0]
+            for r in gt_cells.itertuples():
+                is_hit = r.peringkat <= top_k
+                folium.CircleMarker(
+                    location=[r.lat, r.lon],
+                    radius=4,
+                    color="#00e5ff" if is_hit else "#3b82f6",
+                    fill=True,
+                    fill_color="#00e5ff" if is_hit else "#3b82f6",
+                    fill_opacity=0.9,
+                    popup=folium.Popup(
+                        f"<b>{'✅ HIT' if is_hit else '❌ MISS'} (Rank #{r.peringkat})</b><br>"
+                        f"Deteksi Aktual: {int(r.gt_cnt)}<br>"
+                        f"Probabilitas Model: {r.prob_risiko*100:.2f}%",
+                        max_width=230,
+                    ),
+                ).add_to(fg_gt)
 
         folium.LayerControl().add_to(m)
         st_folium(m, width=None, height=540, returned_objects=[])
+        st.caption(
+            "Legenda: 🔴 **Merah** = Peringkat #1–50 (Kritis) | 🟠 **Oranye** = Peringkat #51–100 (Tinggi) | "
+            "🟡 **Kuning** = Peringkat >100 | 🔵 **Biru/Cyan** = Ground Truth Hotspot Aktual (mode backtest)."
+        )
 
+        # Tombol Download CSV & KML
         c_dl1, c_dl2 = st.columns(2)
         c_dl1.download_button(
             f"⬇️ Download Top-{top_k} Alert (CSV)",
@@ -793,12 +922,15 @@ with tab_peta:
         )
 
         st.subheader(f"📋 Daftar Top-{top_k} Sel Risiko Tertinggi ({w_aktif} — {t_aktif})")
+        cols_show = [
+            "peringkat", "sel_id", "lat", "lon", "prob_risiko", "tier_risiko",
+            "cnt_lag0", "cnt_sum26", "weeks_since", "hist_rate_ewma",
+            "rain_lag0", "dry_4w", "peat_ml"
+        ]
+        if has_gt:
+            cols_show.insert(6, "gt_cnt")
         st.dataframe(
-            top_df[[
-                "peringkat", "sel_id", "lat", "lon", "prob_risiko", "tier_risiko",
-                "cnt_lag0", "cnt_sum26", "weeks_since", "hist_rate_ewma",
-                "rain_lag0", "dry_4w", "peat_ml"
-            ]],
+            top_df[cols_show],
             use_container_width=True,
             hide_index=True,
         )
