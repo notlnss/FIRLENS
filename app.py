@@ -2,7 +2,7 @@ import io
 import json
 import math
 import zipfile
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import folium
@@ -26,7 +26,7 @@ except ImportError:
 # KONFIGURASI HALAMAN
 # ==============================================================================
 st.set_page_config(
-    page_title="Early Warning Karhutla — Model v10.6 (Location-Agnostic)",
+    page_title="FIRLENS — Early Warning Karhutla (v10.6)",
     page_icon="🔥",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -185,8 +185,9 @@ def fetch_chirps_gee(grid_df: pd.DataFrame, target_week: date):
     return pd.DataFrame(recs)
 
 
+@st.cache_data(ttl=3600)
 def fetch_firms_hotspots(bbox: tuple, map_key: str, days: int = 10):
-    """Tarik hotspot VIIRS terbaru dari NASA FIRMS API."""
+    """Tarik hotspot VIIRS terbaru dari NASA FIRMS API (di-cache 1 jam)."""
     lon_min, lat_min, lon_max, lat_max = bbox
     area = f"{lon_min},{lat_min},{lon_max},{lat_max}"
     url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{map_key}/VIIRS_SNPP_NRT/{area}/{days}"
@@ -263,7 +264,10 @@ def bangun_fitur_inferensi(
     df["cnt_sum8"] = df["cnt_sum4"] * rng.uniform(1.1, 1.8, n_cells)
     df["cnt_sum13"] = df["cnt_sum8"] * rng.uniform(1.1, 1.5, n_cells)
     df["cnt_sum26"] = df["cnt_sum13"] * rng.uniform(1.1, 1.6, n_cells)
-    df["weeks_since"] = np.where(df["cnt_lag0"] > 0, 1.0, np.where(df["cnt_sum4"] > 0, 3.0, rng.uniform(8.0, 120.0, n_cells)))
+    df["weeks_since"] = np.where(
+        df["cnt_lag0"] > 0, 1.0,
+        np.where(df["cnt_sum4"] > 0, 3.0, rng.uniform(8.0, 120.0, n_cells))
+    )
 
     df["hist_rate_2016"] = np.clip((df["cnt_sum26"] > 0).astype(float) * 0.05 + df["peat_ml"] * 0.04, 0, 0.4)
     df["hist_rate_104w"] = df["hist_rate_2016"] * rng.uniform(0.8, 1.2, n_cells)
@@ -359,7 +363,7 @@ def buat_kml_google_earth(df_top: pd.DataFrame, nama_wilayah: str, target_week: 
 # ==============================================================================
 # 6. ANTARMUKA STREAMLIT (UI)
 # ==============================================================================
-st.title("🔥 Sistem Peringatan Dini Karhutla — Model v10.6 (Multi-Lokasi)")
+st.title("🔥 FIRLENS — Karhutla Heatmap & Early Warning (v10.6)")
 st.caption(
     "Model XGBoost *Location-Agnostic* (55 fitur, bebas *data leakage*) dengan integrasi "
     "**Google Earth Engine (CHIRPS)**, **NASA FIRMS**, dan **Google Satellite Hybrid**."
@@ -403,9 +407,9 @@ with st.sidebar:
     top_k = st.slider("Jumlah Sel Peringatan Dini (Top-K)", min_value=25, max_value=200, value=100, step=25)
 
     st.divider()
-    st.subheader("🛰️ Sumber Data Live (Opsional)")
+    st.subheader("🛰️ Sumber Data Live")
     use_gee = st.checkbox("Tarik Hujan Live dari Google Earth Engine (CHIRPS)", value=False)
-    firms_key = st.text_input("NASA FIRMS MAP_KEY (Opsional)", type="password")
+    use_firms = st.checkbox("Tarik Hotspot Live dari NASA FIRMS (VIIRS)", value=True)
     run_btn = st.button("🚀 Jalankan Prediksi Risiko", type="primary", use_container_width=True)
 
 # --- TABS UTAMA ---
@@ -432,12 +436,16 @@ with tab_peta:
                         st.warning(f"{msg_gee} — beralih ke mode simulasi cuaca.")
 
                 firms_df = None
-                if firms_key.strip():
-                    try:
-                        firms_df = fetch_firms_hotspots(bbox, firms_key.strip(), days=10)
-                        st.toast(f"NASA FIRMS berhasil ditarik ({len(firms_df)} titik panas).")
-                    except Exception as e:
-                        st.warning(f"Gagal menarik NASA FIRMS, beralih ke mode simulasi: {e}")
+                if use_firms:
+                    firms_key = st.secrets.get("NASA_FIRMS_KEY", "")
+                    if firms_key:
+                        try:
+                            firms_df = fetch_firms_hotspots(bbox, firms_key, days=10)
+                            st.toast(f"NASA FIRMS berhasil ditarik ({len(firms_df)} titik panas).")
+                        except Exception as e:
+                            st.warning(f"Gagal menarik NASA FIRMS, beralih ke mode simulasi: {e}")
+                    else:
+                        st.warning("NASA_FIRMS_KEY belum diatur di Streamlit Secrets — beralih ke mode simulasi.")
 
                 df_feat = bangun_fitur_inferensi(
                     grid_df, target_week, meta["features"], cuaca_df=cuaca_df, firms_df=firms_df
