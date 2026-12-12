@@ -126,12 +126,10 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
         .geometry()
     )
 
-    # Buat grid titik 0.05 derajat (~5.5 km) langsung di dalam poligon provinsi
     proj = ee.Projection("EPSG:4326").atScale(5550)
     lonlat = ee.Image.pixelLonLat().reproject(proj)
     mask_img = ee.Image.constant(1).clip(region).reproject(proj)
 
-    # Tutupan lahan ESA WorldCover v200 (10m -> agregasi fraksi per sel 5.5 km)
     wc = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
     wc_tree = wc.eq(10).rename("wc_tree")
     wc_shrub = wc.eq(20).rename("wc_shrub")
@@ -143,25 +141,22 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     wc_wetland = wc.eq(90).rename("wc_wetland")
     wc_mangrove = wc.eq(95).rename("wc_mangrove")
 
-    # Elevasi SRTM
-    srtm = ee.Image("USGS/SRTMGL1_003").select("elevation")
-    elev_mean = srtm.rename("elev_mean")
+    srtm = ee.Image("USGS/SRTMGL1_003").select("elevation").rename("elev_mean")
 
     stack = ee.Image.cat([
         lonlat,
         wc_tree, wc_shrub, wc_grass, wc_crop, wc_built,
         wc_bare, wc_water, wc_wetland, wc_mangrove,
-        elev_mean,
+        srtm,
     ]).updateMask(mask_img)
 
-    # Sample semua piksel daratan provinsi pada resolusi ~5.5 km
     fc = stack.reduceResolution(
-        reducer=ee.Reducer.mean(), maxPixels=1024
+        reducer=ee.Reducer.mean(), maxPixels=500000
     ).sample(
         region=region,
         scale=5550,
         geometries=False,
-        tileScale=4,
+        tileScale=8,
     )
     info = fc.getInfo()
 
@@ -175,8 +170,9 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
         wc_s = float(p.get("wc_shrub") or 0.0)
         elev = float(p.get("elev_mean") or 10.0)
 
-        # Proksi gambut berbasis dataran rendah + lahan basah/semak
-        peat_proxy = float(np.clip((wc_w * 2.5 + wc_s * 0.4) * (1.0 if elev < 35 else 0.15), 0.0, 1.0))
+        peat_proxy = float(
+            np.clip((wc_w * 2.5 + wc_s * 0.4) * (1.0 if elev < 35 else 0.15), 0.0, 1.0)
+        )
 
         rows.append({
             "sel_id": idx,
@@ -201,7 +197,9 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
         })
 
     df = pd.DataFrame(rows)
-    # Hitung indeks grid i_lat, i_lon untuk matriks ketetanggaan
+    if df.empty:
+        raise RuntimeError(f"Tidak ada sel grid daratan yang ter-sample untuk {nama_provinsi}.")
+
     lat_min, lon_min = df["lat"].min(), df["lon"].min()
     df["i_lat"] = np.rint((df["lat"] - lat_min) / step_deg).astype(int)
     df["i_lon"] = np.rint((df["lon"] - lon_min) / step_deg).astype(int)
