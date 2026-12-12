@@ -283,7 +283,7 @@ def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
 def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
     """
     Tarik histori hotspot mingguan (104 minggu sebelum target_week) secara kausal via GEE
-    menggunakan agregasi ee.Image per minggu (aman dari limit 5000 vektor/fitur).
+    menggunakan agregasi ee.Image per minggu (aman dari limit 5000 vektor/fitur dan band kosong).
     """
     obs_end = target_week - timedelta(days=1)
     obs_start_104w = obs_end - timedelta(days=728)
@@ -307,11 +307,11 @@ def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_
     for w in range(104):
         w_end = obs_end - timedelta(days=w * 7)
         w_start = w_end - timedelta(days=6)
+        sub_ic = firms_ic.filterDate(str(w_start), str(w_end + timedelta(days=1)))
         cnt_img = (
-            firms_ic.filterDate(str(w_start), str(w_end + timedelta(days=1)))
-            .map(lambda img: img.gt(0))
-            .sum()
-            .unmask(0)
+            ee.Image(0)
+            .byte()
+            .add(sub_ic.map(lambda img: img.gt(0).unmask(0)).sum().unmask(0))
             .rename(f"w_{w}")
         )
         week_images.append(cnt_img)
