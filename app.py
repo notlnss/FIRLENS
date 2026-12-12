@@ -255,11 +255,12 @@ def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
 
 
 @st.cache_data(ttl=3600)
-def fetch_firms_hotspots(bbox: tuple, map_key: str, days: int = 10):
-    """Tarik hotspot VIIRS terbaru dari NASA FIRMS API (di-cache 1 jam)."""
+def fetch_firms_hotspots(bbox: tuple, map_key: str, days: int = 5):
+    """Tarik hotspot VIIRS terbaru dari NASA FIRMS API (rentang hari 1..5, di-cache 1 jam)."""
+    days_valid = int(np.clip(days, 1, 5))
     lon_min, lat_min, lon_max, lat_max = bbox
     area = f"{lon_min:.3f},{lat_min:.3f},{lon_max:.3f},{lat_max:.3f}"
-    url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{map_key}/VIIRS_SNPP_NRT/{area}/{days}"
+    url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{map_key}/VIIRS_SNPP_NRT/{area}/{days_valid}"
     resp = requests.get(url, timeout=30)
     resp.raise_for_status()
     if "Invalid" in resp.text or len(resp.text.strip()) < 20:
@@ -408,7 +409,7 @@ def buat_kml_google_earth(df_top: pd.DataFrame, nama_wilayah: str, target_week: 
         <b>Minggu Target:</b> {target_week}<br/>
         <b>Tier Risiko:</b> {r.tier_risiko}<br/>
         <b>Probabilitas:</b> {r.prob_risiko*100:.2f}%<br/>
-        <b>Hotspot 10 Hari Terakhir:</b> {int(r.cnt_lag0)} titik<br/>
+        <b>Hotspot 5 Hari Terakhir:</b> {int(r.cnt_lag0)} titik<br/>
         <b>Hujan 1 Minggu Lalu:</b> {r.rain_lag0:.1f} mm<br/>
         <b>Hari Kering (4w):</b> {r.dry_4w:.0f} hari
       ]]></description>
@@ -521,8 +522,8 @@ with tab_peta:
                             float(grid_df["lat"].max()),
                         )
                         try:
-                            firms_df = fetch_firms_hotspots(bbox, firms_key, days=10)
-                            st.toast(f"NASA FIRMS ditarik: {len(firms_df)} titik panas dalam 10 hari terakhir.")
+                            firms_df = fetch_firms_hotspots(bbox, firms_key, days=5)
+                            st.toast(f"NASA FIRMS ditarik: {len(firms_df)} titik panas dalam 5 hari terakhir.")
                         except Exception as e:
                             st.warning(f"Gagal menarik NASA FIRMS: {e}")
                     else:
@@ -560,7 +561,7 @@ with tab_peta:
         k1.metric("Wilayah Aktif", w_aktif)
         k2.metric("Sel Daratan (0.05°)", f"{len(hasil):,}")
         k3.metric("Probabilitas Tertinggi", f"{top_df['prob_risiko'].max()*100:.1f}%")
-        k4.metric("Hotspot Aktif (10h)", f"{int(hasil['cnt_lag0'].sum()):,} titik")
+        k4.metric("Hotspot Aktif (5h)", f"{int(hasil['cnt_lag0'].sum()):,} titik")
 
         # Peta Satelit Interaktif
         center_lat = float(hasil["lat"].mean())
@@ -588,7 +589,7 @@ with tab_peta:
                     f"<b>Rank #{r.peringkat} — {r.tier_risiko}</b><br>"
                     f"Probabilitas: <b>{r.prob_risiko*100:.2f}%</b><br>"
                     f"Koordinat: ({r.lat:.3f}, {r.lon:.3f})<br>"
-                    f"Hotspot 10h: {int(r.cnt_lag0)} | Hujan 1w: {r.rain_lag0:.1f} mm",
+                    f"Hotspot 5h: {int(r.cnt_lag0)} | Hujan 1w: {r.rain_lag0:.1f} mm",
                     max_width=240,
                 ),
             ).add_to(m)
