@@ -280,6 +280,153 @@ def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
 
 
 @st.cache_data(ttl=3600)
+def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
+    """
+    Tarik arsip titik panas historis dari GEE (`FIRMS`) untuk membentuk fitur histori
+    mingguan secara kausal (sebelum target_week): lag0..lag3, sum4..sum26,
+    weeks_since, serta hist_rate_2016, hist_rate_104w, dan hist_rate_ewma.
+    """
+    obs_end = target_week - timedelta(days=1)
+    obs_start_2016 = date(2016, 1, 1)
+
+    bbox = ee.Geometry.Rectangle([
+        float(_grid_df["lon"].min()) - 0.1,
+        float(_grid_df["lat"].min()) - 0.1,
+        float(_grid_df["lon"].max()) + 0.1,
+        float(_grid_df["lat"].max()) + 0.1,
+    ])
+
+    firms_ic = (
+        ee.ImageCollection("FIRMS")
+        .filterBounds(bbox)
+        .filterDate(str(obs_start_2016), str(obs_end + timedelta(days=1)))
+        .select("T21")
+    )
+
+    def _img_to_points(img):
+        d_str = ee.Date(img.get("system:time_start")).format("YYYY-MM-dd")
+        active_mask = img.gt(0)
+        vecs = active_mask.selfMask().reduceToVectors(
+            geometry=bbox,
+            scale=1000,
+            geometryType="centroid",
+            eightConnected=True,
+            maxPixels=500000,
+        )
+        return vecs.map(lambda f: f.set("acq_date", d_str))
+
+    fc_pts = firms_ic.map(_img_to_points).flatten()
+    info = fc_pts.limit(20000).getInfo()
+
+    hs_rows = []
+    for feat in info.get("features", []):
+        props = feat.get("properties", {})
+        acq_str = props.get("acq_date")
+        geom = feat.get("geometry", {})
+        coords = geom.get("coordinates")
+        if not acq_str or not coords or len(coords) < 2:
+            continue
+        try:
+            acq_d = date.fromisoformat(str(acq_str)[:10])
+        except ValueError:
+            continue
+        if acq_d > obs_end:
+            continue
+        hs_rows.append((float(coords[1]), float(coords[0]), acq_d))
+
+    n_cells = len(_grid_df)
+    out = pd.DataFrame({"sel_id": _grid_df["sel_id"].to_numpy()})
+
+    if not hs_rows:
+        out["hist_cnt_lag0"] = 0.0
+        out["cnt_lag1"] = 0.0
+        out["cnt_lag2"] = 0.0
+        out["cnt_lag3"] = 0.0
+        out["hist_cnt_sum4"] = 0.0
+        out["cnt_sum8"] = 0.0
+        out["cnt_sum13"] = 0.0
+        out["cnt_sum26"] = 0.0
+        out["weeks_since"] = 52.0
+        out["hist_rate_2016"] = 0.0
+        out["hist_rate_104w"] = 0.0
+        out["hist_rate_ewma"] = 0.0
+        return out
+
+    hs_df = pd.DataFrame(hs_rows, columns=["lat", "lon", "acq_date"])
+    hs_df["days_ago"] = (obs_end - hs_df["acq_date"]).apply(lambda d: d.days)
+    hs_df["week_idx"] = np.floor(hs_df["days_ago"] / 7.0).astype(int)
+
+    tree = cKDTree(_grid_df[["lat", "lon"]].to_numpy())
+    dists, idxs = tree.query(hs_df[["lat", "lon"]].to_numpy(), k=1)
+    valid = dists <= 0.04
+    hs_df = hs_df.loc[valid].copy()
+    hs_df["sel_idx"] = idxs[valid]
+
+    def _count_week_range(w_start: int, w_end_excl: int) -> np.ndarray:
+        sub = hs_df[(hs_df["week_idx"] >= w_start) & (hs_df["week_idx"] < w_end_excl)]
+        arr = np.zeros(n_cells, dtype=np.float32)
+        if len(sub) > 0:
+            vc = sub["sel_idx"].value_counts()
+            arr[vc.index.to_numpy()] = vc.to_numpy(dtype=np.float32)
+        return arr
+
+    c_w0 = _count_week_range(0, 1)
+    c_w1 = _count_week_range(1, 2)
+    c_w2 = _count_week_range(2, 3)
+    c_w3 = _count_week_range(3, 4)
+
+    c_s4 = _count_week_range(0, 4)
+    c_s8 = _count_week_range(0, 8)
+    c_s13 = _count_week_range(0, 13)
+    c_s26 = _count_week_range(0, 26)
+
+    weeks_since = np.full(n_cells, 104.0, dtype=np.float32)
+    if len(hs_df) > 0:
+        min_w_per_cell = hs_df.groupby("sel_idx")["week_idx"].min()
+        for s_idx, w_val in min_w_per_cell.items():
+            weeks_since[int(s_idx)] = float(np.clip(w_val + 1, 1, 104))
+
+    sub_104 = hs_df[hs_df["week_idx"] < 104]
+    rate_104w = np.zeros(n_cells, dtype=np.float32)
+    if len(sub_104) > 0:
+        act_w_104 = sub_104.groupby("sel_idx")["week_idx"].nunique()
+        for s_idx, n_w in act_w_104.items():
+            rate_104w[int(s_idx)] = float(n_w) / 104.0
+
+    ewma = np.zeros(n_cells, dtype=np.float32)
+    alpha = 0.15
+    if len(sub_104) > 0:
+        act_mat = np.zeros((n_cells, 104), dtype=np.float32)
+        pairs = sub_104[["sel_idx", "week_idx"]].drop_duplicates()
+        act_mat[pairs["sel_idx"].to_numpy(), pairs["week_idx"].to_numpy()] = 1.0
+        state = np.zeros(n_cells, dtype=np.float32)
+        for w in range(103, -1, -1):
+            state = alpha * act_mat[:, w] + (1.0 - alpha) * state
+        ewma = state
+
+    total_weeks_2016 = max(1.0, (obs_end - obs_start_2016).days / 7.0)
+    rate_2016 = np.zeros(n_cells, dtype=np.float32)
+    if len(hs_df) > 0:
+        act_w_all = hs_df.groupby("sel_idx")["week_idx"].nunique()
+        for s_idx, n_w in act_w_all.items():
+            rate_2016[int(s_idx)] = float(n_w) / total_weeks_2016
+
+    out["hist_cnt_lag0"] = c_w0
+    out["cnt_lag1"] = c_w1
+    out["cnt_lag2"] = c_w2
+    out["cnt_lag3"] = c_w3
+    out["hist_cnt_sum4"] = c_s4
+    out["cnt_sum8"] = c_s8
+    out["cnt_sum13"] = c_s13
+    out["cnt_sum26"] = c_s26
+    out["weeks_since"] = weeks_since
+    out["hist_rate_2016"] = rate_2016
+    out["hist_rate_104w"] = rate_104w
+    out["hist_rate_ewma"] = ewma
+    return out
+
+
+@st.cache_data(ttl=3600)
 def fetch_firms_hotspots(bbox: tuple, map_key: str, days: int = 5):
     """Tarik hotspot VIIRS terbaru dari S-NPP, NOAA-20, dan NOAA-21 (rentang 1..5 hari, cache 1 jam)."""
     days_valid = int(np.clip(days, 1, 5))
@@ -301,7 +448,7 @@ def fetch_firms_hotspots(bbox: tuple, map_key: str, days: int = 5):
 
 
 # ==============================================================================
-# 4. MATRIKS TETANGGA & PERAKITAN 55 FITUR (TANPA ANGKA ACAK)
+# 4. MATRIKS TETANGGA & PERAKITAN 55 FITUR (LENGKAP HISTORI + DETERMINISTIK)
 # ==============================================================================
 def buat_matriks_tetangga(grid_df: pd.DataFrame, radius: int = 1, exclude_inner: int = 0):
     n_cells = len(grid_df)
@@ -331,8 +478,9 @@ def bangun_fitur_bersih(
     fitur_55: list,
     cuaca_df: pd.DataFrame = None,
     firms_df: pd.DataFrame = None,
+    hist_df: pd.DataFrame = None,
 ):
-    """Merakit 55 fitur v10.6 secara deterministik (100% bebas angka acak)."""
+    """Merakit 55 fitur v10.6 secara deterministik dengan histori lengkap (GEE FIRMS + FIRMS live)."""
     df = grid_df.merge(stat_df, on="sel_id", how="left").fillna(0.0)
     n_cells = len(df)
     W1_sum, W1_mean = buat_matriks_tetangga(grid_df, radius=1, exclude_inner=0)
@@ -347,33 +495,56 @@ def bangun_fitur_bersih(
         df["rain_13w"] = 455.0
         df["dry_4w"] = 12.0
 
-    cnt_lag0 = np.zeros(n_cells, dtype=np.float32)
+    if hist_df is not None and len(hist_df) > 0:
+        df = df.merge(hist_df, on="sel_id", how="left").fillna(0.0)
+    else:
+        df["hist_cnt_lag0"] = 0.0
+        df["cnt_lag1"] = 0.0
+        df["cnt_lag2"] = 0.0
+        df["cnt_lag3"] = 0.0
+        df["hist_cnt_sum4"] = 0.0
+        df["cnt_sum8"] = 0.0
+        df["cnt_sum13"] = 0.0
+        df["cnt_sum26"] = 0.0
+        df["weeks_since"] = 52.0
+        df["hist_rate_2016"] = 0.0
+        df["hist_rate_104w"] = 0.0
+        df["hist_rate_ewma"] = 0.0
+
+    live_cnt = np.zeros(n_cells, dtype=np.float32)
     if firms_df is not None and len(firms_df) > 0:
         tree = cKDTree(df[["lat", "lon"]].to_numpy())
         dists, idxs = tree.query(firms_df[["latitude", "longitude"]].to_numpy(), k=1)
         valid = dists <= 0.04
         for idx in idxs[valid]:
-            cnt_lag0[idx] += 1.0
+            live_cnt[idx] += 1.0
 
+    cnt_lag0 = np.maximum(live_cnt, df["hist_cnt_lag0"].to_numpy(dtype=np.float32))
     df["cnt_lag0"] = cnt_lag0
-    df["cnt_lag1"] = 0.0
-    df["cnt_lag2"] = 0.0
-    df["cnt_lag3"] = 0.0
-    df["cnt_sum4"] = cnt_lag0
-    df["cnt_sum8"] = cnt_lag0
-    df["cnt_sum13"] = cnt_lag0
-    df["cnt_sum26"] = cnt_lag0
-    df["weeks_since"] = np.where(cnt_lag0 > 0, 1.0, 52.0)
 
-    df["hist_rate_2016"] = np.where(cnt_lag0 > 0, 0.05, 0.0)
-    df["hist_rate_104w"] = df["hist_rate_2016"]
-    df["hist_rate_ewma"] = df["hist_rate_2016"]
+    hist_sum4_prev = np.maximum(0.0, df["hist_cnt_sum4"].to_numpy(dtype=np.float32) - df["hist_cnt_lag0"].to_numpy(dtype=np.float32))
+    df["cnt_sum4"] = hist_sum4_prev + cnt_lag0
+    df["cnt_sum8"] = np.maximum(df["cnt_sum8"].to_numpy(dtype=np.float32), df["cnt_sum4"].to_numpy(dtype=np.float32))
+    df["cnt_sum13"] = np.maximum(df["cnt_sum13"].to_numpy(dtype=np.float32), df["cnt_sum8"].to_numpy(dtype=np.float32))
+    df["cnt_sum26"] = np.maximum(df["cnt_sum26"].to_numpy(dtype=np.float32), df["cnt_sum13"].to_numpy(dtype=np.float32))
+    df["weeks_since"] = np.where(cnt_lag0 > 0, 1.0, df["weeks_since"].to_numpy(dtype=np.float32))
 
+    df["hist_rate_2016"] = np.where(
+        df["hist_rate_2016"] > 0, df["hist_rate_2016"], np.where(cnt_lag0 > 0, 0.05, 0.0)
+    )
+    df["hist_rate_104w"] = np.where(
+        df["hist_rate_104w"] > 0, df["hist_rate_104w"], df["hist_rate_2016"]
+    )
+    df["hist_rate_ewma"] = np.where(
+        df["hist_rate_ewma"] > 0, df["hist_rate_ewma"], df["hist_rate_2016"]
+    )
+
+    cnt_lag1 = df["cnt_lag1"].to_numpy(dtype=np.float32)
     df["nb_lag0"] = W1_sum @ cnt_lag0
-    df["nb_lag1"] = 0.0
-    df["nb_sum4"] = df["nb_lag0"]
+    df["nb_lag1"] = W1_sum @ cnt_lag1
+    df["nb_sum4"] = W1_sum @ df["cnt_sum4"].to_numpy(dtype=np.float32)
     df["nb5_lag0"] = (W1_sum + W2_sum) @ cnt_lag0
-    df["nb5_sum4"] = df["nb5_lag0"]
+    df["nb5_sum4"] = (W1_sum + W2_sum) @ df["cnt_sum4"].to_numpy(dtype=np.float32)
 
     df["nb1_hist_mean"] = W1_mean @ df["hist_rate_2016"].to_numpy(dtype=np.float32)
     df["nb2_hist_mean"] = W2_mean @ df["hist_rate_2016"].to_numpy(dtype=np.float32)
@@ -434,7 +605,9 @@ def buat_kml_google_earth(df_top: pd.DataFrame, nama_wilayah: str, target_week: 
         <b>Minggu Target:</b> {target_week}<br/>
         <b>Tier Risiko:</b> {r.tier_risiko}<br/>
         <b>Probabilitas:</b> {r.prob_risiko*100:.2f}%<br/>
-        <b>Hotspot 5 Hari Terakhir:</b> {int(r.cnt_lag0)} titik<br/>
+        <b>Hotspot Aktif / Lag0:</b> {int(r.cnt_lag0)} titik<br/>
+        <b>Akumulasi 26w:</b> {int(r.cnt_sum26)} titik<br/>
+        <b>EWMA Histori:</b> {r.hist_rate_ewma:.3f}<br/>
         <b>Hujan 1 Minggu Lalu:</b> {r.rain_lag0:.1f} mm<br/>
         <b>Hari Kering (4w):</b> {r.dry_4w:.0f} hari
       ]]></description>
@@ -457,8 +630,8 @@ def buat_kml_google_earth(df_top: pd.DataFrame, nama_wilayah: str, target_week: 
 # ==============================================================================
 st.title("🔥 FIRLENS — Karhutla Heatmap & Early Warning (v10.6)")
 st.caption(
-    "Model XGBoost *Location-Agnostic* (55 fitur, bebas *data leakage*) dengan "
-    "**Polygon Masking Daratan**, **Google Earth Engine (WorldCover, SRTM, CHIRPS)**, dan **NASA FIRMS**."
+    "Model XGBoost *Location-Agnostic* (55 fitur lengkap + histori GEE FIRMS, bebas *data leakage*) dengan "
+    "**Polygon Masking Daratan**, **Google Earth Engine (WorldCover, SRTM, CHIRPS, FIRMS)**, dan **NASA FIRMS Live**."
 )
 
 with st.sidebar:
@@ -485,8 +658,9 @@ with st.sidebar:
     top_k = st.slider("Jumlah Sel Peringatan Dini (Top-K)", min_value=25, max_value=200, value=100, step=25)
 
     st.divider()
-    st.subheader("🛰️ Sumber Data Live")
-    use_gee = st.checkbox("Gunakan Google Earth Engine (Batas Provinsi, Lahan & CHIRPS)", value=True)
+    st.subheader("🛰️ Sumber Data & Histori")
+    use_gee = st.checkbox("Gunakan GEE (Batas Provinsi, Lahan & CHIRPS)", value=True)
+    use_hist_gee = st.checkbox("Tarik Fitur Histori Hotspot dari GEE (Lag1..3, Sum26 & EWMA)", value=True)
     use_firms = st.checkbox("Tarik Hotspot Live dari NASA FIRMS (VIIRS S-NPP, NOAA-20 & 21)", value=True)
     run_btn = st.button("🚀 Jalankan Prediksi Risiko", type="primary", use_container_width=True)
 
@@ -497,9 +671,9 @@ with tab_peta:
         st.info("Silakan muat bundel model `model_v10_6_agnostic_bundle.zip` di sidebar terlebih dahulu.")
     elif run_btn or "hasil_pred" in st.session_state:
         if run_btn:
-            with st.spinner(f"Memproses grid daratan asli untuk {wilayah} & menghitung 55 fitur..."):
-                grid_df, stat_df, cuaca_df = None, None, None
-                ok_gee, msg_gee = init_gee() if use_gee else (False, "GEE dimatikan.")
+            with st.spinner(f"Memproses grid daratan asli untuk {wilayah}, histori GEE & 55 fitur..."):
+                grid_df, stat_df, cuaca_df, hist_df = None, None, None, None
+                ok_gee, msg_gee = init_gee() if (use_gee or use_hist_gee) else (False, "GEE dimatikan.")
 
                 if wilayah == "Riau":
                     local_grid, local_stat = load_local_riau_static("data")
@@ -524,12 +698,19 @@ with tab_peta:
                         )
                         st.stop()
 
-                if ok_gee:
+                if use_gee and ok_gee:
                     try:
                         cuaca_df = fetch_chirps_gee(grid_df, target_week, f"{wilayah}_{target_week}")
                         st.toast(f"Curah hujan CHIRPS GEE berhasil ditarik ({len(cuaca_df)} sel).")
                     except Exception as e:
                         st.warning(f"CHIRPS GEE gagal ditarik, memakai baseline cuaca netral: {e}")
+
+                if use_hist_gee and ok_gee:
+                    try:
+                        hist_df = fetch_history_hotspots_gee(grid_df, target_week, f"hist_{wilayah}_{target_week}")
+                        st.toast("Fitur histori hotspot (lag, sum26, weeks_since & EWMA) berhasil ditarik dari GEE.")
+                    except Exception as e:
+                        st.warning(f"Histori GEE gagal ditarik, memakai fallback deterministik: {e}")
 
                 firms_df = None
                 if use_firms:
@@ -551,12 +732,15 @@ with tab_peta:
 
                 df_feat = bangun_fitur_bersih(
                     grid_df, stat_df, target_week, meta["features"],
-                    cuaca_df=cuaca_df, firms_df=firms_df,
+                    cuaca_df=cuaca_df, firms_df=firms_df, hist_df=hist_df,
                 )
                 X = df_feat[meta["features"]].to_numpy(dtype=np.float32)
                 prob = model.predict_proba(X)[:, 1]
 
-                hasil = df_feat[["sel_id", "lat", "lon", "cnt_lag0", "rain_lag0", "dry_4w", "peat_ml"]].copy()
+                hasil = df_feat[[
+                    "sel_id", "lat", "lon", "cnt_lag0", "cnt_sum26",
+                    "weeks_since", "hist_rate_ewma", "rain_lag0", "dry_4w", "peat_ml"
+                ]].copy()
                 hasil["prob_risiko"] = prob
                 hasil = hasil.sort_values("prob_risiko", ascending=False).reset_index(drop=True)
                 hasil["peringkat"] = np.arange(1, len(hasil) + 1)
@@ -606,8 +790,9 @@ with tab_peta:
                     f"<b>Rank #{r.peringkat} — {r.tier_risiko}</b><br>"
                     f"Probabilitas: <b>{r.prob_risiko*100:.2f}%</b><br>"
                     f"Koordinat: ({r.lat:.3f}, {r.lon:.3f})<br>"
-                    f"Hotspot 5h: {int(r.cnt_lag0)} | Hujan 1w: {r.rain_lag0:.1f} mm",
-                    max_width=240,
+                    f"Hotspot Lag0: {int(r.cnt_lag0)} | Sum26w: {int(r.cnt_sum26)}<br>"
+                    f"EWMA Hist: {r.hist_rate_ewma:.3f} | Hujan 1w: {r.rain_lag0:.1f} mm",
+                    max_width=260,
                 ),
             ).add_to(m)
 
@@ -632,7 +817,11 @@ with tab_peta:
 
         st.subheader(f"📋 Daftar Top-{top_k} Sel Risiko Tertinggi ({w_aktif} — {t_aktif})")
         st.dataframe(
-            top_df[["peringkat", "sel_id", "lat", "lon", "prob_risiko", "tier_risiko", "cnt_lag0", "rain_lag0", "dry_4w", "peat_ml"]],
+            top_df[[
+                "peringkat", "sel_id", "lat", "lon", "prob_risiko", "tier_risiko",
+                "cnt_lag0", "cnt_sum26", "weeks_since", "hist_rate_ewma",
+                "rain_lag0", "dry_4w", "peat_ml"
+            ]],
             use_container_width=True,
             hide_index=True,
         )
