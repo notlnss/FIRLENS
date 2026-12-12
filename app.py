@@ -115,8 +115,9 @@ def init_gee():
 @st.cache_data(ttl=86400)
 def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     """
-    Membuat grid 0.05 derajat yang HANYA berada di dalam poligon daratan provinsi
+    Membuat grid 0.05 derajat (~5.5 km) yang HANYA berada di dalam poligon daratan provinsi
     (bebas laut & negara tetangga) + mengekstrak tutupan lahan (WorldCover) & elevasi (SRTM).
+    Menggunakan sampleRegions() pada titik grid agar aman dari batas 65536 piksel reduceResolution().
     """
     gaul_name = PROVINSI_GAUL[nama_provinsi]
     region = (
@@ -127,8 +128,31 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     )
 
     proj = ee.Projection("EPSG:4326").atScale(5550)
-    lonlat = ee.Image.pixelLonLat().reproject(proj)
-    mask_img = ee.Image.constant(1).clip(region).reproject(proj)
+    lonlat_masked = ee.Image.pixelLonLat().clip(region).reproject(proj)
+
+    grid_pts_fc = lonlat_masked.sample(
+        region=region,
+        scale=5550,
+        geometries=True,
+        tileScale=8,
+    )
+    pts_info = grid_pts_fc.getInfo()
+
+    base_pts = []
+    ee_features = []
+    for idx, feat in enumerate(pts_info.get("features", [])):
+        p = feat.get("properties", {})
+        if "latitude" not in p or "longitude" not in p:
+            continue
+        lat = round(float(p["latitude"]), 4)
+        lon = round(float(p["longitude"]), 4)
+        base_pts.append((idx, lat, lon))
+        ee_features.append(
+            ee.Feature(ee.Geometry.Point([lon, lat]), {"sel_id": idx})
+        )
+
+    if not base_pts:
+        raise RuntimeError(f"Tidak ada sel grid daratan yang ter-sample untuk {nama_provinsi}.")
 
     wc = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
     wc_tree = wc.eq(10).rename("wc_tree")
@@ -140,31 +164,32 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     wc_water = wc.eq(80).rename("wc_water")
     wc_wetland = wc.eq(90).rename("wc_wetland")
     wc_mangrove = wc.eq(95).rename("wc_mangrove")
-
     srtm = ee.Image("USGS/SRTMGL1_003").select("elevation").rename("elev_mean")
 
-    stack = ee.Image.cat([
-        lonlat,
+    static_stack = ee.Image.cat([
         wc_tree, wc_shrub, wc_grass, wc_crop, wc_built,
         wc_bare, wc_water, wc_wetland, wc_mangrove,
         srtm,
-    ]).updateMask(mask_img)
+    ]).unmask(0)
 
-    fc = stack.reduceResolution(
-        reducer=ee.Reducer.mean(), maxPixels=500000
-    ).sample(
-        region=region,
-        scale=5550,
-        geometries=False,
-        tileScale=8,
-    )
-    info = fc.getInfo()
+    props_by_id = {}
+    batch_size = 1500
+    for start in range(0, len(ee_features), batch_size):
+        chunk_fc = ee.FeatureCollection(ee_features[start:start + batch_size])
+        sampled = static_stack.sampleRegions(
+            collection=chunk_fc,
+            scale=5550,
+            tileScale=8,
+            geometries=False,
+        ).getInfo()
+        for f in sampled.get("features", []):
+            fp = f.get("properties", {})
+            if "sel_id" in fp:
+                props_by_id[int(fp["sel_id"])] = fp
 
     rows = []
-    for idx, feat in enumerate(info.get("features", [])):
-        p = feat["properties"]
-        lat = round(float(p["latitude"]), 4)
-        lon = round(float(p["longitude"]), 4)
+    for idx, lat, lon in base_pts:
+        p = props_by_id.get(idx, {})
         wc_w = float(p.get("wc_wetland") or 0.0)
         wc_t = float(p.get("wc_tree") or 0.0)
         wc_s = float(p.get("wc_shrub") or 0.0)
@@ -197,9 +222,6 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
         })
 
     df = pd.DataFrame(rows)
-    if df.empty:
-        raise RuntimeError(f"Tidak ada sel grid daratan yang ter-sample untuk {nama_provinsi}.")
-
     lat_min, lon_min = df["lat"].min(), df["lon"].min()
     df["i_lat"] = np.rint((df["lat"] - lat_min) / step_deg).astype(int)
     df["i_lon"] = np.rint((df["lon"] - lon_min) / step_deg).astype(int)
@@ -230,25 +252,30 @@ def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
         .rename("dry_4w")
     )
 
-    stack = ee.Image.cat([rain_lag0, rain_4w, rain_9w, rain_13w, dry_4w])
-    pts = ee.FeatureCollection([
+    stack = ee.Image.cat([rain_lag0, rain_4w, rain_9w, rain_13w, dry_4w]).unmask(0)
+    all_pts = [
         ee.Feature(ee.Geometry.Point([r.lon, r.lat]), {"sel_id": int(r.sel_id)})
         for r in _grid_df.itertuples()
-    ])
-    sampled = stack.reduceRegions(collection=pts, reducer=ee.Reducer.first(), scale=5500)
-    info = sampled.getInfo()
+    ]
 
     recs = []
-    for f in info.get("features", []):
-        p = f["properties"]
-        recs.append({
-            "sel_id": int(p["sel_id"]),
-            "rain_lag0": float(p.get("rain_lag0") or 0.0),
-            "rain_4w": float(p.get("rain_4w") or 0.0),
-            "rain_9w": float(p.get("rain_9w") or 0.0),
-            "rain_13w": float(p.get("rain_13w") or 0.0),
-            "dry_4w": float(p.get("dry_4w") or 0.0),
-        })
+    batch_size = 1500
+    for start in range(0, len(all_pts), batch_size):
+        chunk_fc = ee.FeatureCollection(all_pts[start:start + batch_size])
+        sampled = stack.sampleRegions(
+            collection=chunk_fc, scale=5550, tileScale=8, geometries=False
+        ).getInfo()
+        for f in sampled.get("features", []):
+            p = f.get("properties", {})
+            if "sel_id" in p:
+                recs.append({
+                    "sel_id": int(p["sel_id"]),
+                    "rain_lag0": float(p.get("rain_lag0") or 0.0),
+                    "rain_4w": float(p.get("rain_4w") or 0.0),
+                    "rain_9w": float(p.get("rain_9w") or 0.0),
+                    "rain_13w": float(p.get("rain_13w") or 0.0),
+                    "dry_4w": float(p.get("dry_4w") or 0.0),
+                })
     return pd.DataFrame(recs)
 
 
@@ -304,7 +331,6 @@ def bangun_fitur_bersih(
     W1_sum, W1_mean = buat_matriks_tetangga(grid_df, radius=1, exclude_inner=0)
     W2_sum, W2_mean = buat_matriks_tetangga(grid_df, radius=2, exclude_inner=1)
 
-    # 1. Fitur Cuaca (dari GEE CHIRPS jika tersedia, else nilai netral musiman konstan)
     if cuaca_df is not None and len(cuaca_df) > 0:
         df = df.merge(cuaca_df, on="sel_id", how="left").fillna(0.0)
     else:
@@ -314,7 +340,6 @@ def bangun_fitur_bersih(
         df["rain_13w"] = 455.0
         df["dry_4w"] = 12.0
 
-    # 2. Fitur Hotspot dari NASA FIRMS (jika 0 titik panas, biarkan 0 — jangan diacak!)
     cnt_lag0 = np.zeros(n_cells, dtype=np.float32)
     if firms_df is not None and len(firms_df) > 0:
         tree = cKDTree(df[["lat", "lon"]].to_numpy())
@@ -337,7 +362,6 @@ def bangun_fitur_bersih(
     df["hist_rate_104w"] = df["hist_rate_2016"]
     df["hist_rate_ewma"] = df["hist_rate_2016"]
 
-    # 3. Fitur Spasial & Tetangga (3x3 dan 5x5)
     df["nb_lag0"] = W1_sum @ cnt_lag0
     df["nb_lag1"] = 0.0
     df["nb_sum4"] = df["nb_lag0"]
@@ -358,7 +382,6 @@ def bangun_fitur_bersih(
             nb1_max[i] = s26[nbs].max()
     df["nb1_sum26_max"] = nb1_max
 
-    # Jarak ke sel aktif terdekat (km)
     coords_km = np.column_stack([
         df["lat"].to_numpy() * 110.574,
         df["lon"].to_numpy() * 111.320 * np.cos(np.radians(df["lat"].mean())),
@@ -370,7 +393,6 @@ def bangun_fitur_bersih(
     else:
         df["dist_aktif_lag0_km"] = 250.0
 
-    # Konteks lahan tetangga & interaksi
     df["nb1_wc_tree"] = W1_mean @ df["wc_tree"].to_numpy(dtype=np.float32)
     df["nb1_wc_crop"] = W1_mean @ df["wc_crop"].to_numpy(dtype=np.float32)
     df["nb1_peat_ml"] = W1_mean @ df["peat_ml"].to_numpy(dtype=np.float32)
@@ -378,12 +400,10 @@ def bangun_fitur_bersih(
     df["edge_tree_crop"] = df["wc_tree"] * df["wc_crop"]
     df["peat_x_shrub"] = df["peat_ml"] * df["wc_shrub"]
 
-    # Musiman
     woy = float(target_week.isocalendar()[1])
     df["sin_woy"] = math.sin(2 * math.pi * woy / 52.1775)
     df["cos_woy"] = math.cos(2 * math.pi * woy / 52.1775)
 
-    # Fitur regional ternormalisasi (v10.6 location-agnostic)
     df["reg_cnt_per_cell_lag0"] = float(cnt_lag0.sum()) / float(n_cells)
     df["reg_act_rate_lag0"] = float((cnt_lag0 > 0).sum()) / float(n_cells)
     df["reg_cnt_per_cell_sum4"] = float(df["cnt_sum4"].sum()) / float(n_cells)
@@ -434,7 +454,6 @@ st.caption(
     "**Polygon Masking Daratan**, **Google Earth Engine (WorldCover, SRTM, CHIRPS)**, dan **NASA FIRMS**."
 )
 
-# --- SIDEBAR ---
 with st.sidebar:
     st.header("⚙️ Pengaturan Model & Lokasi")
 
@@ -464,7 +483,6 @@ with st.sidebar:
     use_firms = st.checkbox("Tarik Hotspot Live dari NASA FIRMS (VIIRS)", value=True)
     run_btn = st.button("🚀 Jalankan Prediksi Risiko", type="primary", use_container_width=True)
 
-# --- TABS UTAMA ---
 tab_peta, tab_info = st.tabs(["🗺️ Peta Risiko & Peringatan Dini", "📊 Evaluasi & Info Model v10.6"])
 
 with tab_peta:
@@ -476,7 +494,6 @@ with tab_peta:
                 grid_df, stat_df, cuaca_df = None, None, None
                 ok_gee, msg_gee = init_gee() if use_gee else (False, "GEE dimatikan.")
 
-                # 1. Siapkan Grid Daratan & Fitur Statis (Prioritas: File Lokal untuk Riau, else GEE)
                 if wilayah == "Riau":
                     local_grid, local_stat = load_local_riau_static("data")
                     if local_grid is not None:
@@ -500,7 +517,6 @@ with tab_peta:
                         )
                         st.stop()
 
-                # 2. Tarik Cuaca CHIRPS dari GEE (jika aktif)
                 if ok_gee:
                     try:
                         cuaca_df = fetch_chirps_gee(grid_df, target_week, f"{wilayah}_{target_week}")
@@ -508,7 +524,6 @@ with tab_peta:
                     except Exception as e:
                         st.warning(f"CHIRPS GEE gagal ditarik, memakai baseline cuaca netral: {e}")
 
-                # 3. Tarik Hotspot Live NASA FIRMS
                 firms_df = None
                 if use_firms:
                     firms_key = st.secrets.get("NASA_FIRMS_KEY", "")
@@ -527,7 +542,6 @@ with tab_peta:
                     else:
                         st.warning("`NASA_FIRMS_KEY` belum diatur di Streamlit Secrets.")
 
-                # 4. Rakit 55 Fitur Deterministik & Prediksi
                 df_feat = bangun_fitur_bersih(
                     grid_df, stat_df, target_week, meta["features"],
                     cuaca_df=cuaca_df, firms_df=firms_df,
@@ -554,14 +568,12 @@ with tab_peta:
         t_aktif = st.session_state["target_aktif"]
         top_df = hasil.head(top_k)
 
-        # KPI Cards
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("Wilayah Aktif", w_aktif)
         k2.metric("Sel Daratan (0.05°)", f"{len(hasil):,}")
         k3.metric("Probabilitas Tertinggi", f"{top_df['prob_risiko'].max()*100:.1f}%")
         k4.metric("Hotspot Aktif (5h)", f"{int(hasil['cnt_lag0'].sum()):,} titik")
 
-        # Peta Satelit Interaktif
         center_lat = float(hasil["lat"].mean())
         center_lon = float(hasil["lon"].mean())
         m = folium.Map(location=[center_lat, center_lon], zoom_start=8, tiles=None)
@@ -595,7 +607,6 @@ with tab_peta:
         folium.LayerControl().add_to(m)
         st_folium(m, width=None, height=540, returned_objects=[])
 
-        # Tombol Download CSV & KML
         c_dl1, c_dl2 = st.columns(2)
         c_dl1.download_button(
             f"⬇️ Download Top-{top_k} Alert (CSV)",
