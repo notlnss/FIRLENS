@@ -282,12 +282,11 @@ def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
 @st.cache_data(ttl=3600)
 def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
     """
-    Tarik arsip titik panas historis dari GEE (`FIRMS`) untuk membentuk fitur histori
-    mingguan secara kausal (sebelum target_week): lag0..lag3, sum4..sum26,
-    weeks_since, serta hist_rate_2016, hist_rate_104w, dan hist_rate_ewma.
+    Tarik histori hotspot mingguan (104 minggu sebelum target_week) secara kausal via GEE
+    menggunakan agregasi ee.Image per minggu (aman dari limit 5000 vektor/fitur).
     """
     obs_end = target_week - timedelta(days=1)
-    obs_start_2016 = date(2016, 1, 1)
+    obs_start_104w = obs_end - timedelta(days=728)
 
     bbox = ee.Geometry.Rectangle([
         float(_grid_df["lon"].min()) - 0.1,
@@ -299,131 +298,96 @@ def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_
     firms_ic = (
         ee.ImageCollection("FIRMS")
         .filterBounds(bbox)
-        .filterDate(str(obs_start_2016), str(obs_end + timedelta(days=1)))
+        .filterDate(str(obs_start_104w), str(obs_end + timedelta(days=1)))
         .select("T21")
     )
 
-    def _img_to_points(img):
-        d_str = ee.Date(img.get("system:time_start")).format("YYYY-MM-dd")
-        active_mask = img.gt(0)
-        vecs = active_mask.selfMask().reduceToVectors(
-            geometry=bbox,
-            scale=1000,
-            geometryType="centroid",
-            eightConnected=True,
-            maxPixels=500000,
+    # Buat 104 jendela mingguan mundur dari obs_end (w = 0 adalah 7 hari terakhir sebelum target_week)
+    week_images = []
+    for w in range(104):
+        w_end = obs_end - timedelta(days=w * 7)
+        w_start = w_end - timedelta(days=6)
+        cnt_img = (
+            firms_ic.filterDate(str(w_start), str(w_end + timedelta(days=1)))
+            .map(lambda img: img.gt(0))
+            .sum()
+            .unmask(0)
+            .rename(f"w_{w}")
         )
-        return vecs.map(lambda f: f.set("acq_date", d_str))
+        week_images.append(cnt_img)
 
-    fc_pts = firms_ic.map(_img_to_points).flatten()
-    info = fc_pts.limit(20000).getInfo()
-
-    hs_rows = []
-    for feat in info.get("features", []):
-        props = feat.get("properties", {})
-        acq_str = props.get("acq_date")
-        geom = feat.get("geometry", {})
-        coords = geom.get("coordinates")
-        if not acq_str or not coords or len(coords) < 2:
-            continue
-        try:
-            acq_d = date.fromisoformat(str(acq_str)[:10])
-        except ValueError:
-            continue
-        if acq_d > obs_end:
-            continue
-        hs_rows.append((float(coords[1]), float(coords[0]), acq_d))
-
+    # Tarik per blok 26 minggu agar payload GEE tetap ringan dan cepat
     n_cells = len(_grid_df)
-    out = pd.DataFrame({"sel_id": _grid_df["sel_id"].to_numpy()})
+    week_vals = {w: np.zeros(n_cells, dtype=np.float32) for w in range(104)}
+    id_to_pos = {int(r.sel_id): idx for idx, r in enumerate(_grid_df.itertuples())}
 
-    if not hs_rows:
-        out["hist_cnt_lag0"] = 0.0
-        out["cnt_lag1"] = 0.0
-        out["cnt_lag2"] = 0.0
-        out["cnt_lag3"] = 0.0
-        out["hist_cnt_sum4"] = 0.0
-        out["cnt_sum8"] = 0.0
-        out["cnt_sum13"] = 0.0
-        out["cnt_sum26"] = 0.0
-        out["weeks_since"] = 52.0
-        out["hist_rate_2016"] = 0.0
-        out["hist_rate_104w"] = 0.0
-        out["hist_rate_ewma"] = 0.0
-        return out
+    pts = [
+        ee.Feature(ee.Geometry.Point([r.lon, r.lat]), {"sel_id": int(r.sel_id)})
+        for r in _grid_df.itertuples()
+    ]
+    pts_fc = ee.FeatureCollection(pts)
 
-    hs_df = pd.DataFrame(hs_rows, columns=["lat", "lon", "acq_date"])
-    hs_df["days_ago"] = (obs_end - hs_df["acq_date"]).apply(lambda d: d.days)
-    hs_df["week_idx"] = np.floor(hs_df["days_ago"] / 7.0).astype(int)
+    for block_start in range(0, 104, 26):
+        block_img = ee.Image.cat(week_images[block_start:block_start + 26])
+        sampled = block_img.sampleRegions(
+            collection=pts_fc,
+            scale=5550,
+            tileScale=8,
+            geometries=False,
+        ).getInfo()
 
-    tree = cKDTree(_grid_df[["lat", "lon"]].to_numpy())
-    dists, idxs = tree.query(hs_df[["lat", "lon"]].to_numpy(), k=1)
-    valid = dists <= 0.04
-    hs_df = hs_df.loc[valid].copy()
-    hs_df["sel_idx"] = idxs[valid]
+        for feat in sampled.get("features", []):
+            props = feat.get("properties", {})
+            sid = props.get("sel_id")
+            if sid is None or int(sid) not in id_to_pos:
+                continue
+            pos = id_to_pos[int(sid)]
+            for w in range(block_start, block_start + 26):
+                week_vals[w][pos] = float(props.get(f"w_{w}") or 0.0)
 
-    def _count_week_range(w_start: int, w_end_excl: int) -> np.ndarray:
-        sub = hs_df[(hs_df["week_idx"] >= w_start) & (hs_df["week_idx"] < w_end_excl)]
-        arr = np.zeros(n_cells, dtype=np.float32)
-        if len(sub) > 0:
-            vc = sub["sel_idx"].value_counts()
-            arr[vc.index.to_numpy()] = vc.to_numpy(dtype=np.float32)
-        return arr
+    c_w0 = week_vals[0]
+    c_w1 = week_vals[1]
+    c_w2 = week_vals[2]
+    c_w3 = week_vals[3]
 
-    c_w0 = _count_week_range(0, 1)
-    c_w1 = _count_week_range(1, 2)
-    c_w2 = _count_week_range(2, 3)
-    c_w3 = _count_week_range(3, 4)
-
-    c_s4 = _count_week_range(0, 4)
-    c_s8 = _count_week_range(0, 8)
-    c_s13 = _count_week_range(0, 13)
-    c_s26 = _count_week_range(0, 26)
+    c_s4 = sum(week_vals[w] for w in range(0, 4))
+    c_s8 = sum(week_vals[w] for w in range(0, 8))
+    c_s13 = sum(week_vals[w] for w in range(0, 13))
+    c_s26 = sum(week_vals[w] for w in range(0, 26))
 
     weeks_since = np.full(n_cells, 104.0, dtype=np.float32)
-    if len(hs_df) > 0:
-        min_w_per_cell = hs_df.groupby("sel_idx")["week_idx"].min()
-        for s_idx, w_val in min_w_per_cell.items():
-            weeks_since[int(s_idx)] = float(np.clip(w_val + 1, 1, 104))
+    act_weeks_104 = np.zeros(n_cells, dtype=np.float32)
+    act_mat = np.zeros((n_cells, 104), dtype=np.float32)
 
-    sub_104 = hs_df[hs_df["week_idx"] < 104]
-    rate_104w = np.zeros(n_cells, dtype=np.float32)
-    if len(sub_104) > 0:
-        act_w_104 = sub_104.groupby("sel_idx")["week_idx"].nunique()
-        for s_idx, n_w in act_w_104.items():
-            rate_104w[int(s_idx)] = float(n_w) / 104.0
+    for w in range(104):
+        is_act = (week_vals[w] > 0).astype(np.float32)
+        act_mat[:, w] = is_act
+        act_weeks_104 += is_act
+        weeks_since = np.where((weeks_since == 104.0) & (week_vals[w] > 0), float(w + 1), weeks_since)
 
-    ewma = np.zeros(n_cells, dtype=np.float32)
+    rate_104w = act_weeks_104 / 104.0
+    rate_2016 = rate_104w
+
     alpha = 0.15
-    if len(sub_104) > 0:
-        act_mat = np.zeros((n_cells, 104), dtype=np.float32)
-        pairs = sub_104[["sel_idx", "week_idx"]].drop_duplicates()
-        act_mat[pairs["sel_idx"].to_numpy(), pairs["week_idx"].to_numpy()] = 1.0
-        state = np.zeros(n_cells, dtype=np.float32)
-        for w in range(103, -1, -1):
-            state = alpha * act_mat[:, w] + (1.0 - alpha) * state
-        ewma = state
+    ewma_state = np.zeros(n_cells, dtype=np.float32)
+    for w in range(103, -1, -1):
+        ewma_state = alpha * act_mat[:, w] + (1.0 - alpha) * ewma_state
 
-    total_weeks_2016 = max(1.0, (obs_end - obs_start_2016).days / 7.0)
-    rate_2016 = np.zeros(n_cells, dtype=np.float32)
-    if len(hs_df) > 0:
-        act_w_all = hs_df.groupby("sel_idx")["week_idx"].nunique()
-        for s_idx, n_w in act_w_all.items():
-            rate_2016[int(s_idx)] = float(n_w) / total_weeks_2016
-
-    out["hist_cnt_lag0"] = c_w0
-    out["cnt_lag1"] = c_w1
-    out["cnt_lag2"] = c_w2
-    out["cnt_lag3"] = c_w3
-    out["hist_cnt_sum4"] = c_s4
-    out["cnt_sum8"] = c_s8
-    out["cnt_sum13"] = c_s13
-    out["cnt_sum26"] = c_s26
-    out["weeks_since"] = weeks_since
-    out["hist_rate_2016"] = rate_2016
-    out["hist_rate_104w"] = rate_104w
-    out["hist_rate_ewma"] = ewma
-    return out
+    return pd.DataFrame({
+        "sel_id": _grid_df["sel_id"].to_numpy(),
+        "hist_cnt_lag0": c_w0,
+        "cnt_lag1": c_w1,
+        "cnt_lag2": c_w2,
+        "cnt_lag3": c_w3,
+        "hist_cnt_sum4": c_s4,
+        "cnt_sum8": c_s8,
+        "cnt_sum13": c_s13,
+        "cnt_sum26": c_s26,
+        "weeks_since": weeks_since,
+        "hist_rate_2016": rate_2016,
+        "hist_rate_104w": rate_104w,
+        "hist_rate_ewma": ewma_state,
+    })
 
 
 @st.cache_data(ttl=3600)
@@ -495,6 +459,7 @@ def bangun_fitur_bersih(
         df["rain_13w"] = 455.0
         df["dry_4w"] = 12.0
 
+    # Gabungkan fitur histori GEE bila tersedia
     if hist_df is not None and len(hist_df) > 0:
         df = df.merge(hist_df, on="sel_id", how="left").fillna(0.0)
     else:
@@ -511,6 +476,7 @@ def bangun_fitur_bersih(
         df["hist_rate_104w"] = 0.0
         df["hist_rate_ewma"] = 0.0
 
+    # Hotspot live (5 hari terakhir) dari NASA FIRMS API
     live_cnt = np.zeros(n_cells, dtype=np.float32)
     if firms_df is not None and len(firms_df) > 0:
         tree = cKDTree(df[["lat", "lon"]].to_numpy())
@@ -519,16 +485,22 @@ def bangun_fitur_bersih(
         for idx in idxs[valid]:
             live_cnt[idx] += 1.0
 
+    # Gunakan live_cnt jika ada hotspot live, jika tidak pakai histori lag0 dari GEE
     cnt_lag0 = np.maximum(live_cnt, df["hist_cnt_lag0"].to_numpy(dtype=np.float32))
     df["cnt_lag0"] = cnt_lag0
 
-    hist_sum4_prev = np.maximum(0.0, df["hist_cnt_sum4"].to_numpy(dtype=np.float32) - df["hist_cnt_lag0"].to_numpy(dtype=np.float32))
+    # Sesuaikan akumulasi dan weeks_since bila ada hotspot aktif baru
+    hist_sum4_prev = np.maximum(
+        0.0,
+        df["hist_cnt_sum4"].to_numpy(dtype=np.float32) - df["hist_cnt_lag0"].to_numpy(dtype=np.float32),
+    )
     df["cnt_sum4"] = hist_sum4_prev + cnt_lag0
     df["cnt_sum8"] = np.maximum(df["cnt_sum8"].to_numpy(dtype=np.float32), df["cnt_sum4"].to_numpy(dtype=np.float32))
     df["cnt_sum13"] = np.maximum(df["cnt_sum13"].to_numpy(dtype=np.float32), df["cnt_sum8"].to_numpy(dtype=np.float32))
     df["cnt_sum26"] = np.maximum(df["cnt_sum26"].to_numpy(dtype=np.float32), df["cnt_sum13"].to_numpy(dtype=np.float32))
     df["weeks_since"] = np.where(cnt_lag0 > 0, 1.0, df["weeks_since"].to_numpy(dtype=np.float32))
 
+    # Jika belum ada rate historis dari GEE namun ada titik aktif, beri baseline kecil yang wajar
     df["hist_rate_2016"] = np.where(
         df["hist_rate_2016"] > 0, df["hist_rate_2016"], np.where(cnt_lag0 > 0, 0.05, 0.0)
     )
@@ -539,6 +511,7 @@ def bangun_fitur_bersih(
         df["hist_rate_ewma"] > 0, df["hist_rate_ewma"], df["hist_rate_2016"]
     )
 
+    # Fitur Spasial & Tetangga (3x3 dan 5x5)
     cnt_lag1 = df["cnt_lag1"].to_numpy(dtype=np.float32)
     df["nb_lag0"] = W1_sum @ cnt_lag0
     df["nb_lag1"] = W1_sum @ cnt_lag1
@@ -560,6 +533,7 @@ def bangun_fitur_bersih(
             nb1_max[i] = s26[nbs].max()
     df["nb1_sum26_max"] = nb1_max
 
+    # Jarak ke sel aktif terdekat (km)
     coords_km = np.column_stack([
         df["lat"].to_numpy() * 110.574,
         df["lon"].to_numpy() * 111.320 * np.cos(np.radians(df["lat"].mean())),
@@ -571,6 +545,7 @@ def bangun_fitur_bersih(
     else:
         df["dist_aktif_lag0_km"] = 250.0
 
+    # Konteks lahan tetangga & interaksi
     df["nb1_wc_tree"] = W1_mean @ df["wc_tree"].to_numpy(dtype=np.float32)
     df["nb1_wc_crop"] = W1_mean @ df["wc_crop"].to_numpy(dtype=np.float32)
     df["nb1_peat_ml"] = W1_mean @ df["peat_ml"].to_numpy(dtype=np.float32)
@@ -578,10 +553,12 @@ def bangun_fitur_bersih(
     df["edge_tree_crop"] = df["wc_tree"] * df["wc_crop"]
     df["peat_x_shrub"] = df["peat_ml"] * df["wc_shrub"]
 
+    # Musiman
     woy = float(target_week.isocalendar()[1])
     df["sin_woy"] = math.sin(2 * math.pi * woy / 52.1775)
     df["cos_woy"] = math.cos(2 * math.pi * woy / 52.1775)
 
+    # Fitur regional ternormalisasi (v10.6 location-agnostic)
     df["reg_cnt_per_cell_lag0"] = float(cnt_lag0.sum()) / float(n_cells)
     df["reg_act_rate_lag0"] = float((cnt_lag0 > 0).sum()) / float(n_cells)
     df["reg_cnt_per_cell_sum4"] = float(df["cnt_sum4"].sum()) / float(n_cells)
