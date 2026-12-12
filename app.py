@@ -281,16 +281,23 @@ def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
 
 @st.cache_data(ttl=3600)
 def fetch_firms_hotspots(bbox: tuple, map_key: str, days: int = 5):
-    """Tarik hotspot VIIRS terbaru dari NASA FIRMS API (rentang hari 1..5, di-cache 1 jam)."""
+    """Tarik hotspot VIIRS terbaru dari S-NPP, NOAA-20, dan NOAA-21 (rentang 1..5 hari, cache 1 jam)."""
     days_valid = int(np.clip(days, 1, 5))
     lon_min, lat_min, lon_max, lat_max = bbox
     area = f"{lon_min:.3f},{lat_min:.3f},{lon_max:.3f},{lat_max:.3f}"
-    url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{map_key}/VIIRS_SNPP_NRT/{area}/{days_valid}"
-    resp = requests.get(url, timeout=30)
-    resp.raise_for_status()
-    if "Invalid" in resp.text or len(resp.text.strip()) < 20:
+    sources = ["VIIRS_SNPP_NRT", "VIIRS_NOAA20_NRT", "VIIRS_NOAA21_NRT"]
+
+    dfs = []
+    for src in sources:
+        url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{map_key}/{src}/{area}/{days_valid}"
+        resp = requests.get(url, timeout=30)
+        resp.raise_for_status()
+        if "Invalid" not in resp.text and len(resp.text.strip()) >= 20:
+            dfs.append(pd.read_csv(io.StringIO(resp.text)))
+
+    if not dfs:
         return pd.DataFrame(columns=["latitude", "longitude", "acq_date"])
-    return pd.read_csv(io.StringIO(resp.text))
+    return pd.concat(dfs, ignore_index=True)
 
 
 # ==============================================================================
@@ -480,7 +487,7 @@ with st.sidebar:
     st.divider()
     st.subheader("🛰️ Sumber Data Live")
     use_gee = st.checkbox("Gunakan Google Earth Engine (Batas Provinsi, Lahan & CHIRPS)", value=True)
-    use_firms = st.checkbox("Tarik Hotspot Live dari NASA FIRMS (VIIRS)", value=True)
+    use_firms = st.checkbox("Tarik Hotspot Live dari NASA FIRMS (VIIRS S-NPP, NOAA-20 & 21)", value=True)
     run_btn = st.button("🚀 Jalankan Prediksi Risiko", type="primary", use_container_width=True)
 
 tab_peta, tab_info = st.tabs(["🗺️ Peta Risiko & Peringatan Dini", "📊 Evaluasi & Info Model v10.6"])
@@ -536,7 +543,7 @@ with tab_peta:
                         )
                         try:
                             firms_df = fetch_firms_hotspots(bbox, firms_key, days=5)
-                            st.toast(f"NASA FIRMS ditarik: {len(firms_df)} titik panas dalam 5 hari terakhir.")
+                            st.toast(f"NASA FIRMS ditarik: {len(firms_df)} titik panas (5 hari terakhir).")
                         except Exception as e:
                             st.warning(f"Gagal menarik NASA FIRMS: {e}")
                     else:
