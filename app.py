@@ -2293,4 +2293,4 @@ with tab_info:
             )
 
             provs_tr = meta.get("trained_provinces", [])
-            mono_c =
+            mono_c = 
