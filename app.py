@@ -142,33 +142,52 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     riwayat hutan (Hansen GFC 2024 v1.12), dan elevasi (mean + stdDev SRTM) per kotak sel.
     """
     gaul_name = PROVINSI_GAUL[nama_provinsi]
-    region = (
+    region_fc = (
         ee.FeatureCollection("FAO/GAUL/2015/level1")
         .filter(ee.Filter.eq("ADM0_NAME", "Indonesia"))
         .filter(ee.Filter.eq("ADM1_NAME", gaul_name))
-        .geometry()
     )
+    region = region_fc.geometry()
 
-    proj = ee.Projection("EPSG:4326").atScale(5550)
-    lonlat_masked = ee.Image.pixelLonLat().clip(region).reproject(proj)
+    # Bangun kandidat grid reguler 0.05 derajat di Python dari bounding box provinsi,
+    # lalu saring ke daratan provinsi per batch 2.000 titik agar aman dari batas 5.000 elemen GEE
+    # untuk provinsi luas seperti Kalimantan Tengah / Kalimantan Barat.
+    bounds_ring = region.bounds().coordinates().getInfo()[0]
+    lons_b = [pt[0] for pt in bounds_ring]
+    lats_b = [pt[1] for pt in bounds_ring]
+    lat_start = math.floor(min(lats_b) / step_deg) * step_deg + (step_deg / 2.0)
+    lat_stop = math.ceil(max(lats_b) / step_deg) * step_deg
+    lon_start = math.floor(min(lons_b) / step_deg) * step_deg + (step_deg / 2.0)
+    lon_stop = math.ceil(max(lons_b) / step_deg) * step_deg
 
-    grid_pts_fc = lonlat_masked.sample(
-        region=region,
-        scale=5550,
-        geometries=False,
-        tileScale=8,
-    )
-    pts_info = grid_pts_fc.getInfo()
+    cand_lats = np.round(np.arange(lat_start, lat_stop + 1e-6, step_deg), 4)
+    cand_lons = np.round(np.arange(lon_start, lon_stop + 1e-6, step_deg), 4)
+    cand_coords = [(float(lat), float(lon)) for lat in cand_lats for lon in cand_lons]
+
+    land_mask_img = ee.Image(0).byte().paint(region_fc, 1).selfMask().rename("in_land")
+    valid_cids = set()
+    mask_batch = 2000
+    for start in range(0, len(cand_coords), mask_batch):
+        batch_feats = [
+            ee.Feature(ee.Geometry.Point([lon, lat]), {"cid": start + offset})
+            for offset, (lat, lon) in enumerate(cand_coords[start:start + mask_batch])
+        ]
+        res = land_mask_img.sampleRegions(
+            collection=ee.FeatureCollection(batch_feats),
+            scale=1000,
+            tileScale=4,
+            geometries=False,
+        ).getInfo()
+        for f in res.get("features", []):
+            cid = f.get("properties", {}).get("cid")
+            if cid is not None:
+                valid_cids.add(int(cid))
 
     half = step_deg / 2.0
     base_pts = []
     ee_polys = []
-    for idx, feat in enumerate(pts_info.get("features", [])):
-        p = feat.get("properties", {})
-        if "latitude" not in p or "longitude" not in p:
-            continue
-        lat = round(float(p["latitude"]), 4)
-        lon = round(float(p["longitude"]), 4)
+    for idx, cid in enumerate(sorted(valid_cids)):
+        lat, lon = cand_coords[cid]
         base_pts.append((idx, lat, lon))
         ee_polys.append(
             ee.Feature(
