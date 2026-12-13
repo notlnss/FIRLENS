@@ -923,7 +923,7 @@ def fetch_firms_hotspots(bbox: tuple, map_key: str, days: int = 5):
 
 
 # ==============================================================================
-# 4. MATRIKS TETANGGA & PERAKITAN 55 FITUR (LENGKAP HISTORI + DETERMINISTIK)
+# 4. MATRIKS TETANGGA & PERAKITAN 67 FITUR v11.1 / 55 FITUR v10.6 (DETERMINISTIK)
 # ==============================================================================
 def buat_matriks_tetangga(grid_df: pd.DataFrame, radius: int = 1, exclude_inner: int = 0):
     n_cells = len(grid_df)
@@ -1120,6 +1120,7 @@ def terapkan_filter_peringatan(
     adapt_mult_sump: float = 2.0,
     adapt_ratio_pmax: float = 0.42,
     adapt_floor_pct: float = 1.5,
+    calibrated_v11: bool = False,
 ):
     """
     Menyaring daftar sel peringatan secara real-time tanpa memanggil ulang GEE:
@@ -1202,7 +1203,7 @@ def terapkan_filter_peringatan(
         suppressed_rain = 0
         suppressed_nonveg = 0
 
-    # Penentuan Tier Risiko & warna peta agar tetap kontras pada probabilitas terkompresi (v10.6)
+    # Penentuan Tier Risiko & warna peta (otomatis menyesuaikan skala terkalibrasi v11.1 vs v10.6)
     is_adaptive = alert_mode.startswith("Adaptif")
     if is_adaptive:
         ref_peak = max(p_max_cand, 1e-6)
@@ -1213,17 +1214,30 @@ def terapkan_filter_peringatan(
         )
         alert_df["_tier_lvl"] = np.where(rel_ratio >= 0.75, 3, np.where(rel_ratio >= 0.55, 2, 1))
     elif alert_mode != "Top-K Tetap (Mode Lama)":
-        alert_df["tier_risiko"] = np.where(
-            alert_df["prob_risiko"] >= 0.12, "Kritis (≥12%)",
-            np.where(
-                alert_df["prob_risiko"] >= 0.06, "Tinggi (6%–12%)",
-                np.where(alert_df["prob_risiko"] >= 0.03, "Waspada (3%–6%)", "Siaga (<3%)"),
-            ),
-        )
-        alert_df["_tier_lvl"] = np.where(
-            alert_df["prob_risiko"] >= 0.12, 3,
-            np.where(alert_df["prob_risiko"] >= 0.06, 2, 1),
-        )
+        if calibrated_v11:
+            alert_df["tier_risiko"] = np.where(
+                alert_df["prob_risiko"] >= 0.20, "Kritis (≥20%)",
+                np.where(
+                    alert_df["prob_risiko"] >= 0.14, "Tinggi (14%–20%)",
+                    np.where(alert_df["prob_risiko"] >= 0.08, "Waspada (8%–14%)", "Siaga (<8%)"),
+                ),
+            )
+            alert_df["_tier_lvl"] = np.where(
+                alert_df["prob_risiko"] >= 0.20, 3,
+                np.where(alert_df["prob_risiko"] >= 0.14, 2, 1),
+            )
+        else:
+            alert_df["tier_risiko"] = np.where(
+                alert_df["prob_risiko"] >= 0.12, "Kritis (≥12%)",
+                np.where(
+                    alert_df["prob_risiko"] >= 0.06, "Tinggi (6%–12%)",
+                    np.where(alert_df["prob_risiko"] >= 0.03, "Waspada (3%–6%)", "Siaga (<3%)"),
+                ),
+            )
+            alert_df["_tier_lvl"] = np.where(
+                alert_df["prob_risiko"] >= 0.12, 3,
+                np.where(alert_df["prob_risiko"] >= 0.06, 2, 1),
+            )
     else:
         alert_df["tier_risiko"] = np.where(
             alert_df["peringkat"] <= 50, "Kritis (Top-50)",
@@ -1317,27 +1331,49 @@ def simulasi_ambang_probabilitas(
     eff_th_pct: float,
 ):
     """
-    Menghitung tabel simulasi presisi tinggi (step 0.5% di zona bawah) untuk trade-off
-    Precision, Recall Exact, Recall 3x3, False Alarm, FAR (%), F1 Exact, F1 3x3, dan Lift.
+    Menghitung tabel simulasi trade-off ambang probabilitas yang ringkas dan bebas duplikat:
+    - Otomatis meringkas baris kembar di bawah batas Top-K (`p_cap_pct`) menjadi satu titik batas.
+    - Memberikan grid halus pada zona operasional v11.1 (6%–25%) serta penanda ambang aktif & F1 optimal.
     """
     gt_aktif_mask = hasil_df["gt_cnt"] > 0
     total_sel_terbakar = int(gt_aktif_mask.sum())
     total_cells = len(hasil_df)
-    if total_sel_terbakar == 0 or total_cells == 0:
-        return pd.DataFrame()
+    if total_sel_terbakar == 0 or total_cells == 0 or len(cand_df) == 0:
+        return pd.DataFrame(), None
 
     gt_cells_df = hasil_df.loc[gt_aktif_mask, ["i_lat", "i_lon", "gt_cnt"]]
+    gt_coord_set = set(zip(gt_cells_df["i_lat"], gt_cells_df["i_lon"]))
     baseline_random = (total_sel_terbakar / float(total_cells)) * 100.0
-    max_prob_pct = float(cand_df["prob_risiko"].max() * 100.0) if len(cand_df) > 0 else 0.0
+    max_prob_pct = float(cand_df["prob_risiko"].max() * 100.0)
 
-    base_grid = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 50.0]
+    cap_k = alert_mode != "Ambang Probabilitas Murni"
+    cap_boundary_pct = None
+    if cap_k and len(cand_df) >= max_k and max_k > 0:
+        cap_boundary_pct = round(float(cand_df.iloc[max_k - 1]["prob_risiko"]) * 100.0, 2)
+
+    base_grid = [
+        0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0,
+        6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
+        15.0, 16.0, 18.0, 20.0, 22.0, 25.0, 30.0, 35.0, 40.0, 50.0,
+    ]
     eff_rounded = round(float(eff_th_pct), 2)
     if eff_rounded > 0:
         base_grid.append(eff_rounded)
-    thresholds_pct = sorted(set(t for t in base_grid if t <= max(8.0, max_prob_pct + 1.0)))
+    if cap_boundary_pct is not None and cap_boundary_pct > 0:
+        base_grid.append(cap_boundary_pct)
 
-    cap_k = alert_mode != "Ambang Probabilitas Murni"
+    # Jika Top-K cap aktif, sembunyikan ambang di bawah batas cap yang identik (sisakan batas cap & eff_th jika aktif)
+    raw_thresholds = sorted(set(t for t in base_grid if (t <= max(8.0, max_prob_pct + 0.5)) or (eff_rounded > 0 and abs(t - eff_rounded) < 1e-6)))
+    if cap_boundary_pct is not None:
+        thresholds_pct = [
+            t for t in raw_thresholds
+            if (t >= cap_boundary_pct - 1e-6) or (abs(t - eff_rounded) < 1e-6)
+        ]
+    else:
+        thresholds_pct = raw_thresholds
+
     rows = []
+    seen_zero = False
     for th_pct in thresholds_pct:
         th = th_pct / 100.0
         sub = cand_df.loc[cand_df["prob_risiko"] >= th]
@@ -1345,6 +1381,11 @@ def simulasi_ambang_probabilitas(
             sub = sub.head(max_k)
 
         n_alarm = len(sub)
+        if n_alarm == 0:
+            if seen_zero and abs(th_pct - eff_rounded) >= 1e-6:
+                continue
+            seen_zero = True
+
         hit_exact = int((sub["gt_cnt"] > 0).sum()) if n_alarm > 0 else 0
         false_alarm = n_alarm - hit_exact
         far_pct = (false_alarm / float(n_alarm) * 100.0) if n_alarm > 0 else 0.0
@@ -1358,9 +1399,7 @@ def simulasi_ambang_probabilitas(
                 for di in (-1, 0, 1)
                 for dj in (-1, 0, 1)
             }
-            hit_nb = int(gt_cells_df.apply(lambda r: (r["i_lat"], r["i_lon"]) in top_nb_set, axis=1).sum())
-            # Presisi 3x3: proporsi sel alarm yang punya minimal 1 hotspot aktual di radius 1 sel
-            gt_coord_set = set(zip(gt_cells_df["i_lat"], gt_cells_df["i_lon"]))
+            hit_nb = sum(1 for (il, io) in gt_coord_set if (il, io) in top_nb_set)
             alarm_near_gt = sum(
                 1 for (ilat, ilon) in zip(sub["i_lat"], sub["i_lon"])
                 if any((ilat + di, ilon + dj) in gt_coord_set for di in (-1, 0, 1) for dj in (-1, 0, 1))
@@ -1389,7 +1428,44 @@ def simulasi_ambang_probabilitas(
             "Lift (x)": round(lift_exact, 1),
         })
 
-    return pd.DataFrame(rows)
+    sim_df = pd.DataFrame(rows)
+    if len(sim_df) == 0:
+        return sim_df, cap_boundary_pct
+
+    # Hilangkan baris berurutan yang identik jumlah sel & hit-nya (selalu pertahankan baris aktif & batas cap)
+    keep_mask = [True] * len(sim_df)
+    for i in range(1, len(sim_df)):
+        th_cur = float(sim_df.iloc[i]["Ambang (%)"])
+        is_special = (abs(th_cur - eff_rounded) < 1e-6) or (
+            cap_boundary_pct is not None and abs(th_cur - cap_boundary_pct) < 1e-6
+        )
+        if not is_special and (
+            int(sim_df.iloc[i]["Sel Alarm"]) == int(sim_df.iloc[i - 1]["Sel Alarm"])
+            and int(sim_df.iloc[i]["Hit Exact"]) == int(sim_df.iloc[i - 1]["Hit Exact"])
+        ):
+            keep_mask[i] = False
+    sim_df = sim_df.loc[keep_mask].reset_index(drop=True)
+
+    # Tambahkan kolom Penanda (Aktif / Optimal F1 Exact / Optimal F1 3x3 / Cap Top-K)
+    active_rows = sim_df[sim_df["Sel Alarm"] > 0]
+    best_ex_idx = int(active_rows["F1 Exact (%)"].idxmax()) if len(active_rows) > 0 else -1
+    best_3x3_idx = int(active_rows["F1 3x3 (%)"].idxmax()) if len(active_rows) > 0 else -1
+
+    tags = []
+    for idx, r in sim_df.iterrows():
+        t_list = []
+        if abs(float(r["Ambang (%)"]) - eff_rounded) < 1e-6:
+            t_list.append("⭐ Aktif")
+        if idx == best_ex_idx:
+            t_list.append("🎯 Opt F1")
+        if idx == best_3x3_idx:
+            t_list.append("🧭 Opt 3x3")
+        if cap_boundary_pct is not None and abs(float(r["Ambang (%)"]) - cap_boundary_pct) < 1e-6:
+            t_list.append(f"Cap Top-{max_k}")
+        tags.append(" · ".join(t_list) if t_list else "")
+    sim_df.insert(1, "Penanda", tags)
+
+    return sim_df, cap_boundary_pct
 
 
 # ==============================================================================
@@ -1485,89 +1561,125 @@ with st.sidebar:
 
     st.divider()
     st.subheader("🛡️ Filter Anti False Alarm (Real-Time)")
-    alert_mode = st.selectbox(
-        "Mode Penentuan Alarm",
-        [
-            "Adaptif — Rasio Puncak (α × p_max)",
-            "Adaptif — Ekspektasi Kejadian (k × ∑p)",
-            "Hybrid (Ambang Probabilitas + Batas Maks K)",
-            "Ambang Probabilitas Murni",
-            "Top-K Tetap (Mode Lama)",
-        ],
-        index=0,
+    is_calibrated_v11 = bool(is_v11_model and has_calibrator and use_calibration)
+
+    preset_options = [
+        "🎯 Seimbang v11.1 (≥ 12%)",
+        "🛡️ Presisi Tinggi / Hemat Patroli (≥ 15%)",
+        "📡 Sapuan Lebar (≥ 8%)",
+        "⚙️ Kustom / Mode Adaptif",
+    ]
+    default_preset_idx = 0 if is_calibrated_v11 else 3
+    preset_pilihan = st.radio(
+        "Preset Operasional",
+        preset_options,
+        index=default_preset_idx,
         help=(
-            "Default menggunakan Rasio Puncak (42% × p_max) untuk memangkas false alarm sambil "
-            "menyesuaikan skala probabilitas tiap provinsi & musim secara otomatis."
+            "Karena probabilitas v11.1 sudah terkalibrasi (Beta), preset tetap 8% / 12% / 15% stabil lintas provinsi. "
+            "Pilih 'Kustom / Mode Adaptif' untuk mengatur slider rasio puncak atau ambang manual."
         ),
     )
 
-    min_prob_pct = 5.0
+    min_prob_pct = 12.0 if is_calibrated_v11 else 5.0
     adapt_mult_sump = 2.0
     adapt_ratio_pmax = 0.42
     adapt_floor_pct = 1.5
+    default_top_k = 100
 
-    if alert_mode == "Adaptif — Rasio Puncak (α × p_max)":
-        adapt_ratio_pmax = float(
-            st.slider(
-                "Rasio terhadap Probabilitas Puncak (% × p_max)",
-                min_value=15,
-                max_value=75,
-                value=42,
-                step=1,
-                help="Default 42% × p_max (sweet spot F1/Lift) → di Riau (p_max 13.9%) ambang jadi ~5.8%; di Kalteng (p_max 35%) jadi ~14.7%.",
-            )
-        ) / 100.0
-        adapt_floor_pct = float(
-            st.slider(
-                "Lantai Probabilitas Minimum (%)",
-                min_value=0.5,
-                max_value=10.0,
-                value=1.5,
-                step=0.5,
-                help="Sel di bawah lantai ini tidak akan dijadikan alarm meski lolos rasio puncak.",
-            )
-        )
-    elif alert_mode == "Adaptif — Ekspektasi Kejadian (k × ∑p)":
-        adapt_mult_sump = float(
-            st.slider(
-                "Pengali Ekspektasi Kejadian (k × ∑p)",
-                min_value=1.0,
-                max_value=6.0,
-                value=2.0,
-                step=0.5,
-                help="Contoh: jika ∑p = 18 sel dan k = 2.0×, sistem menandai ~36 sel teratas (lebih hemat false alarm).",
-            )
-        )
-        adapt_floor_pct = float(
-            st.slider(
-                "Lantai Probabilitas Minimum (%)",
-                min_value=0.5,
-                max_value=10.0,
-                value=1.5,
-                step=0.5,
-                help="Sel di bawah lantai ini tidak akan dijadikan alarm meski kuota adaptif masih tersisa.",
-            )
-        )
-    elif alert_mode in ("Hybrid (Ambang Probabilitas + Batas Maks K)", "Ambang Probabilitas Murni"):
-        min_prob_pct = float(
-            st.slider(
-                "Ambang Probabilitas Minimum (%)",
-                min_value=0.5,
-                max_value=35.0,
-                value=5.0,
-                step=0.5,
-                format="%.1f%%",
-                help="Presisi 0.5% karena probabilitas model v10.6 sering terkonsentrasi di rentang 2%–15%.",
-            )
+    if preset_pilihan == "🎯 Seimbang v11.1 (≥ 12%)":
+        alert_mode = "Hybrid (Ambang Probabilitas + Batas Maks K)"
+        min_prob_pct = 12.0
+        default_top_k = 100
+        st.caption("Ambang **≥ 12.0%** — seimbang antara tangkapan hotspot (Recall 3×3) & pengendalian *false alarm*.")
+    elif preset_pilihan == "🛡️ Presisi Tinggi / Hemat Patroli (≥ 15%)":
+        alert_mode = "Hybrid (Ambang Probabilitas + Batas Maks K)"
+        min_prob_pct = 15.0
+        default_top_k = 80
+        st.caption("Ambang **≥ 15.0%** — meminimalkan *false alarm* untuk prioritas armada patroli terbatas.")
+    elif preset_pilihan == "📡 Sapuan Lebar (≥ 8%)":
+        alert_mode = "Hybrid (Ambang Probabilitas + Batas Maks K)"
+        min_prob_pct = 8.0
+        default_top_k = 120
+        st.caption("Ambang **≥ 8.0%** — tangkapan hotspot maksimal (optimal F1) dengan sapuan area lebih luas.")
+    else:
+        alert_mode = st.selectbox(
+            "Mode Penentuan Alarm",
+            [
+                "Adaptif — Rasio Puncak (α × p_max)",
+                "Adaptif — Ekspektasi Kejadian (k × ∑p)",
+                "Hybrid (Ambang Probabilitas + Batas Maks K)",
+                "Ambang Probabilitas Murni",
+                "Top-K Tetap (Mode Lama)",
+            ],
+            index=0,
+            help=(
+                "Mode Adaptif menyesuaikan skala probabilitas tiap provinsi & musim secara otomatis; "
+                "Mode Hybrid/Murni memakai ambang probabilitas tetap."
+            ),
         )
 
-    top_k = 100
+        if alert_mode == "Adaptif — Rasio Puncak (α × p_max)":
+            adapt_ratio_pmax = float(
+                st.slider(
+                    "Rasio terhadap Probabilitas Puncak (% × p_max)",
+                    min_value=15,
+                    max_value=75,
+                    value=45 if is_calibrated_v11 else 42,
+                    step=1,
+                    help="Menghitung ambang dinamis sebagai persentase dari skor risiko puncak di provinsi tersebut.",
+                )
+            ) / 100.0
+            adapt_floor_pct = float(
+                st.slider(
+                    "Lantai Probabilitas Minimum (%)",
+                    min_value=0.5,
+                    max_value=15.0,
+                    value=5.0 if is_calibrated_v11 else 1.5,
+                    step=0.5,
+                    help="Sel di bawah lantai ini tidak akan dijadikan alarm meski lolos rasio puncak.",
+                )
+            )
+        elif alert_mode == "Adaptif — Ekspektasi Kejadian (k × ∑p)":
+            adapt_mult_sump = float(
+                st.slider(
+                    "Pengali Ekspektasi Kejadian (k × ∑p)",
+                    min_value=1.0,
+                    max_value=6.0,
+                    value=2.0,
+                    step=0.5,
+                    help="Contoh: jika ∑p = 18 sel dan k = 2.0×, sistem menandai ~36 sel teratas (lebih hemat false alarm).",
+                )
+            )
+            adapt_floor_pct = float(
+                st.slider(
+                    "Lantai Probabilitas Minimum (%)",
+                    min_value=0.5,
+                    max_value=15.0,
+                    value=5.0 if is_calibrated_v11 else 1.5,
+                    step=0.5,
+                    help="Sel di bawah lantai ini tidak akan dijadikan alarm meski kuota adaptif masih tersisa.",
+                )
+            )
+        elif alert_mode in ("Hybrid (Ambang Probabilitas + Batas Maks K)", "Ambang Probabilitas Murni"):
+            min_prob_pct = float(
+                st.slider(
+                    "Ambang Probabilitas Minimum (%)",
+                    min_value=0.5,
+                    max_value=45.0,
+                    value=12.0 if is_calibrated_v11 else 5.0,
+                    step=0.5,
+                    format="%.1f%%",
+                    help="Presisi 0.5%. Untuk model v11.1 terkalibrasi, titik kerja optimal umumnya di rentang 8%–20%.",
+                )
+            )
+
+    top_k = default_top_k
     if alert_mode != "Ambang Probabilitas Murni":
         top_k = st.slider(
             "Batas Maksimum Sel Peringatan (Top-K)",
             min_value=10,
             max_value=200,
-            value=100,
+            value=default_top_k,
             step=10,
         )
 
@@ -1790,14 +1902,34 @@ with tab_peta:
                 st.session_state["target_aktif"] = target_week
                 st.session_state["has_gt"] = has_gt
                 st.session_state["gt_label_src"] = gt_label_src
+                st.session_state["model_aktif_name"] = meta.get("model_name", "FIRLENS")
 
-        hasil = st.session_state["hasil_pred"]
+        hasil = st.session_state["hasil_pred"].copy()
         w_aktif = st.session_state["wilayah_aktif"]
         t_aktif = st.session_state["target_aktif"]
         has_gt = st.session_state.get("has_gt", False)
         gt_label_src = st.session_state.get("gt_label_src", "")
+        m_aktif_name = st.session_state.get("model_aktif_name", "")
 
-        # Terapkan filter Anti-False-Alarm (Adaptif / Presisi 0.5%) & Klaster Zona Siaga real-time
+        # Peringatkan jika pengguna mengubah provinsi/tanggal/model di sidebar tapi belum menekan tombol Jalankan
+        cur_m_name = meta.get("model_name", "FIRLENS") if meta is not None else ""
+        if (w_aktif != wilayah) or (t_aktif != target_week) or (m_aktif_name and m_aktif_name != cur_m_name):
+            st.warning(
+                f"ℹ️ Tampilan di bawah masih merupakan hasil untuk **{w_aktif} ({t_aktif})** "
+                f"dengan model `{m_aktif_name}`. Klik **🚀 Jalankan Prediksi Risiko** di sidebar untuk memperbarui."
+            )
+
+        # Terapkan toggle kalibrasi secara real-time tanpa memanggil ulang GEE (jika prob_raw tersedia)
+        if "prob_raw" in hasil.columns:
+            p_raw_arr = hasil["prob_raw"].to_numpy(dtype=np.float32)
+            if has_calibrator and use_calibration:
+                hasil["prob_risiko"] = apply_calibrator(p_raw_arr, cal_dict)
+            else:
+                hasil["prob_risiko"] = p_raw_arr
+            hasil = hasil.sort_values("prob_risiko", ascending=False).reset_index(drop=True)
+            hasil["peringkat"] = np.arange(1, len(hasil) + 1)
+
+        # Terapkan filter Anti-False-Alarm (Preset v11.1 / Adaptif / Presisi 0.5%) & Klaster Zona Siaga real-time
         alert_df, cand_df, gr_stats = terapkan_filter_peringatan(
             hasil_df=hasil,
             alert_mode=alert_mode,
@@ -1809,6 +1941,7 @@ with tab_peta:
             adapt_mult_sump=adapt_mult_sump,
             adapt_ratio_pmax=adapt_ratio_pmax,
             adapt_floor_pct=adapt_floor_pct,
+            calibrated_v11=is_calibrated_v11,
         )
         alert_df, zona_df = kelompokkan_zona_siaga(alert_df)
         n_alarm = len(alert_df)
@@ -1835,7 +1968,8 @@ with tab_peta:
             delta=f"Ekspektasi ∑p: {exp_active_cells:.1f} sel",
         )
 
-        st.caption(f"⚙️ **Mode aktif ({alert_mode}):** {gr_stats['mode_desc']}")
+        mode_lbl = preset_pilihan if preset_pilihan != "⚙️ Kustom / Mode Adaptif" else alert_mode
+        st.caption(f"⚙️ **Mode aktif ({mode_lbl}):** {gr_stats['mode_desc']}")
 
         if use_guardrail and gr_stats["suppressed_total"] > 0:
             st.info(
@@ -2015,19 +2149,25 @@ with tab_peta:
                 "🟡 **Amber** = Waspada (<55% puncak) | 🩵 **Cyan (outline gelap)** = GT HIT | 🔵 **Biru (outline putih)** = GT MISS."
             )
         elif alert_mode != "Top-K Tetap (Mode Lama)":
-            st.caption(
-                "Legenda: 🔴 **Merah** = Kritis (≥12%) | 🟠 **Oranye** = Tinggi (6%–12%) | "
-                "🟡 **Amber** = Waspada/Siaga (<6%) | 🩵 **Cyan (outline gelap)** = GT HIT | 🔵 **Biru (outline putih)** = GT MISS."
-            )
+            if is_calibrated_v11:
+                st.caption(
+                    "Legenda (Terkalibrasi v11.1): 🔴 **Merah** = Kritis (≥20%) | 🟠 **Oranye** = Tinggi (14%–20%) | "
+                    "🟡 **Amber** = Waspada/Siaga (<14%) | 🩵 **Cyan (outline gelap)** = GT HIT | 🔵 **Biru (outline putih)** = GT MISS."
+                )
+            else:
+                st.caption(
+                    "Legenda: 🔴 **Merah** = Kritis (≥12%) | 🟠 **Oranye** = Tinggi (6%–12%) | "
+                    "🟡 **Amber** = Waspada/Siaga (<6%) | 🩵 **Cyan (outline gelap)** = GT HIT | 🔵 **Biru (outline putih)** = GT MISS."
+                )
         else:
             st.caption(
                 "Legenda: 🔴 **Merah** = Peringkat #1–50 (Kritis) | 🟠 **Oranye** = Peringkat #51–100 (Tinggi) | "
                 "🟡 **Amber** = Peringkat >100 | 🩵 **Cyan (outline gelap)** = GT HIT | 🔵 **Biru (outline putih)** = GT MISS."
             )
 
-        # Kurva & Tabel Simulasi Trade-off Ambang Probabilitas (Presisi 0.5%)
+        # Kurva & Tabel Simulasi Trade-off Ambang Probabilitas (Bebas Duplikat Cap Top-K)
         if has_gt:
-            sim_df = simulasi_ambang_probabilitas(
+            sim_df, cap_boundary_pct = simulasi_ambang_probabilitas(
                 hasil_df=hasil,
                 cand_df=cand_df,
                 alert_mode=alert_mode,
@@ -2036,28 +2176,34 @@ with tab_peta:
             )
             if len(sim_df) > 0:
                 st.divider()
-                st.subheader("📈 Simulasi Trade-off Ambang Probabilitas (Presisi 0.5%)")
-                best_exact = sim_df.loc[sim_df["F1 Exact (%)"].idxmax()]
-                best_3x3 = sim_df.loc[sim_df["F1 3x3 (%)"].idxmax()]
-                c_rec1, c_rec2 = st.columns(2)
-                c_rec1.success(
-                    f"🎯 **Optimal F1 Exact:** ambang **≥ {best_exact['Ambang (%)']:.1f}%** → "
-                    f"**{int(best_exact['Sel Alarm'])} sel** ({int(best_exact['False Alarm'])} false alarm, "
-                    f"Prec **{best_exact['Precision (%)']}%**, Recall Exact **{best_exact['Recall Exact (%)']}%**, "
-                    f"Lift **{best_exact['Lift (x)']}x**)."
-                )
-                c_rec2.info(
-                    f"🧭 **Optimal F1 Radius 3×3 (~5.5 km):** ambang **≥ {best_3x3['Ambang (%)']:.1f}%** → "
-                    f"**{int(best_3x3['Sel Alarm'])} sel** (Recall 3×3 **{best_3x3['Recall 3x3 (%)']}%**, "
-                    f"F1 3×3 **{best_3x3['F1 3x3 (%)']}%**, Lift **{best_3x3['Lift (x)']}x**)."
-                )
-                c_chart, c_tbl = st.columns([1.0, 1.4])
+                st.subheader("📈 Simulasi Trade-off Ambang Probabilitas")
+                sim_pos = sim_df[sim_df["Sel Alarm"] > 0]
+                if len(sim_pos) > 0:
+                    best_exact = sim_pos.loc[sim_pos["F1 Exact (%)"].idxmax()]
+                    best_3x3 = sim_pos.loc[sim_pos["F1 3x3 (%)"].idxmax()]
+                    c_rec1, c_rec2 = st.columns(2)
+                    c_rec1.success(
+                        f"🎯 **Optimal F1 Exact:** ambang **≥ {best_exact['Ambang (%)']:.1f}%** → "
+                        f"**{int(best_exact['Sel Alarm'])} sel** ({int(best_exact['False Alarm'])} false alarm, "
+                        f"Prec **{best_exact['Precision (%)']}%**, Recall Exact **{best_exact['Recall Exact (%)']}%**, "
+                        f"Lift **{best_exact['Lift (x)']}x**)."
+                    )
+                    c_rec2.info(
+                        f"🧭 **Optimal F1 Radius 3×3 (~5.5 km):** ambang **≥ {best_3x3['Ambang (%)']:.1f}%** → "
+                        f"**{int(best_3x3['Sel Alarm'])} sel** (Recall 3×3 **{best_3x3['Recall 3x3 (%)']}%**, "
+                        f"F1 3×3 **{best_3x3['F1 3x3 (%)']}%**, Lift **{best_3x3['Lift (x)']}x**)."
+                    )
+                c_chart, c_tbl = st.columns([1.0, 1.45])
                 with c_chart:
-                    st.caption("Kurva Precision vs Recall (%) berdasarkan Ambang Probabilitas (%)")
+                    st.caption("Kurva Precision vs Recall (%) pada Zona Ambang Efektif")
                     chart_df = sim_df.set_index("Ambang (%)")[["Precision (%)", "Recall Exact (%)", "Recall 3x3 (%)"]]
                     st.line_chart(chart_df)
                 with c_tbl:
-                    st.caption("Tabel Simulasi Jumlah Alarm & False Alarm per Ambang")
+                    cap_note = (
+                        f" (ambang < {cap_boundary_pct:.2f}% diringkas karena mentok Cap Top-{top_k})"
+                        if cap_boundary_pct is not None else ""
+                    )
+                    st.caption(f"Tabel Simulasi Jumlah Alarm & False Alarm{cap_note}")
                     st.dataframe(sim_df, use_container_width=True, hide_index=True)
 
         # Tombol Download CSV & KML
@@ -2147,52 +2293,4 @@ with tab_info:
             )
 
             provs_tr = meta.get("trained_provinces", [])
-            mono_c = meta.get("monotone_constraints", {})
-            st.caption(
-                f"🗺️ **Provinsi Latih ({len(provs_tr)}):** {', '.join(provs_tr)} | "
-                f"🔒 **Monotone Constraints ({len(mono_c)} fitur):** `{mono_c}`"
-            )
-
-            if "feat_imp" in extras:
-                st.markdown("#### Top-20 Feature Importance (Gain)")
-                st.bar_chart(extras["feat_imp"].head(20).set_index("fitur")["gain"])
-                if "kelompok" in extras["feat_imp"].columns:
-                    with st.expander("🔍 Detail Kontribusi 12 Fitur Baru v11 (ERA5-Land & MODIS NDMI)", expanded=False):
-                        st.dataframe(
-                            extras["feat_imp"][extras["feat_imp"]["kelompok"] == "v11_baru"],
-                            use_container_width=True,
-                            hide_index=True,
-                        )
-
-            if "val_temp" in extras:
-                st.markdown("#### Evaluasi Temporal Test 2025 (Lintas 5 Provinsi)")
-                st.dataframe(extras["val_temp"], use_container_width=True, hide_index=True)
-
-            if "sim_fa" in extras:
-                st.markdown("#### Simulasi Operasional False Alarm di Test 2025 (Probabilitas Terkalibrasi)")
-                st.dataframe(extras["sim_fa"], use_container_width=True, hide_index=True)
-
-            if "val_lopo" in extras and len(extras["val_lopo"]) > 0:
-                st.markdown("#### Validasi Spasial Lintas Pulau (5-Fold Leave-One-Province-Out CV)")
-                st.dataframe(extras["val_lopo"], use_container_width=True, hide_index=True)
-
-            if "ablation" in extras:
-                with st.expander("🧪 Tabel Ablasi v10.6 vs v11.1", expanded=False):
-                    st.dataframe(extras["ablation"], use_container_width=True, hide_index=True)
-        else:
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Jumlah Fitur", meta["n_features"])
-            if "temporal_validation_2020_2025" in meta:
-                c2.metric("ROC-AUC (Temporal 2020–2025)", f"{meta['temporal_validation_2020_2025']['ROC_AUC']:.4f}")
-            if "spatial_cv_unseen_quadrants" in meta:
-                c3.metric("ROC-AUC (Spasial Wilayah Baru)", f"{meta['spatial_cv_unseen_quadrants']['ROC_AUC']:.4f}")
-
-            if "feat_imp" in extras:
-                st.markdown("#### Top-15 Feature Importance (Gain)")
-                st.bar_chart(extras["feat_imp"].head(15).set_index("fitur")["gain"])
-
-            if "val_spat" in extras:
-                st.markdown("#### Hasil Validasi Spasial (4-Fold Spatial Block CV)")
-                st.dataframe(extras["val_spat"], use_container_width=True, hide_index=True)
-    else:
-        st.info("Muat artefak model untuk melihat informasi validasi.")
+            mono_c =
