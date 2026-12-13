@@ -2,7 +2,7 @@ import io
 import json
 import math
 import zipfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import folium
@@ -90,7 +90,7 @@ def extract_uploaded_bundle(uploaded_zip, target_dir: Path):
 
 
 # ==============================================================================
-# 2. INISIALISASI GOOGLE EARTH ENGINE (GEE)
+# 2. INISIALISASI GOOGLE EARTH ENGINE (GEE) & HELPER POLIGON SEL
 # ==============================================================================
 def init_gee():
     if not EE_AVAILABLE:
@@ -109,14 +109,37 @@ def init_gee():
         return False, f"GEE belum terautentikasi: {e}"
 
 
+def _build_cell_polygons(grid_df: pd.DataFrame, step_deg: float = 0.05):
+    """Membangun daftar ee.Feature kotak sel 0.05 x 0.05 derajat untuk reduceRegions()."""
+    half = step_deg / 2.0
+    return [
+        ee.Feature(
+            ee.Geometry.Rectangle([
+                float(r.lon) - half,
+                float(r.lat) - half,
+                float(r.lon) + half,
+                float(r.lat) + half,
+            ]),
+            {"sel_id": int(r.sel_id)},
+        )
+        for r in grid_df.itertuples()
+    ]
+
+
+def _strip_geometry_fc(fc):
+    """Menghapus geometri sebelum .getInfo() agar payload JSON GEE ringan dan cepat."""
+    return fc.map(lambda f: ee.Feature(None, f.toDictionary()))
+
+
 # ==============================================================================
-# 3. GRID & FITUR STATIS ASLI DARI GEE (MASKING DARATAN PROVINSI)
+# 3. GRID & FITUR STATIS ASLI DARI GEE (REDUCE REGIONS POLIGON SEL 0.05°)
 # ==============================================================================
 @st.cache_data(ttl=86400)
 def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     """
     Membuat grid 0.05 derajat (~5.5 km) yang HANYA berada di dalam poligon daratan provinsi
-    (bebas laut & negara tetangga) + mengekstrak tutupan lahan (WorldCover) & elevasi (SRTM).
+    (bebas laut & negara tetangga) + mengekstrak proporsi kontinu tutupan lahan (WorldCover),
+    riwayat hutan (Hansen GFC 2024 v1.12), dan elevasi (mean + stdDev SRTM) per kotak sel.
     """
     gaul_name = PROVINSI_GAUL[nama_provinsi]
     region = (
@@ -132,13 +155,14 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     grid_pts_fc = lonlat_masked.sample(
         region=region,
         scale=5550,
-        geometries=True,
+        geometries=False,
         tileScale=8,
     )
     pts_info = grid_pts_fc.getInfo()
 
+    half = step_deg / 2.0
     base_pts = []
-    ee_features = []
+    ee_polys = []
     for idx, feat in enumerate(pts_info.get("features", [])):
         p = feat.get("properties", {})
         if "latitude" not in p or "longitude" not in p:
@@ -146,13 +170,17 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
         lat = round(float(p["latitude"]), 4)
         lon = round(float(p["longitude"]), 4)
         base_pts.append((idx, lat, lon))
-        ee_features.append(
-            ee.Feature(ee.Geometry.Point([lon, lat]), {"sel_id": idx})
+        ee_polys.append(
+            ee.Feature(
+                ee.Geometry.Rectangle([lon - half, lat - half, lon + half, lat + half]),
+                {"sel_id": idx},
+            )
         )
 
     if not base_pts:
         raise RuntimeError(f"Tidak ada sel grid daratan yang ter-sample untuk {nama_provinsi}.")
 
+    # Tutupan lahan ESA WorldCover v200 (dihitung rata-rata proporsi per sel di skala 100 m)
     wc = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
     wc_tree = wc.eq(10).rename("wc_tree")
     wc_shrub = wc.eq(20).rename("wc_shrub")
@@ -163,40 +191,78 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     wc_water = wc.eq(80).rename("wc_water")
     wc_wetland = wc.eq(90).rename("wc_wetland")
     wc_mangrove = wc.eq(95).rename("wc_mangrove")
-    srtm = ee.Image("USGS/SRTMGL1_003").select("elevation").rename("elev_mean")
 
-    static_stack = ee.Image.cat([
+    # Riwayat tutupan pohon 2000 & kehilangan hutan pra-2016 dari Hansen GFC
+    hansen = ee.Image("UMD/hansen/global_forest_change_2024_v1_12")
+    tree2000 = hansen.select("treecover2000").divide(100.0).unmask(0).rename("tree2000")
+    loss_pre2016 = (
+        hansen.select("lossyear")
+        .gt(0)
+        .And(hansen.select("lossyear").lte(15))
+        .unmask(0)
+        .rename("loss_pre2016")
+    )
+
+    frac_stack = ee.Image.cat([
         wc_tree, wc_shrub, wc_grass, wc_crop, wc_built,
         wc_bare, wc_water, wc_wetland, wc_mangrove,
-        srtm,
-    ]).unmask(0)
+        tree2000, loss_pre2016,
+    ]).unmask(0).toFloat()
 
-    props_by_id = {}
-    batch_size = 1500
-    for start in range(0, len(ee_features), batch_size):
-        chunk_fc = ee.FeatureCollection(ee_features[start:start + batch_size])
-        sampled = static_stack.sampleRegions(
-            collection=chunk_fc,
-            scale=5550,
-            tileScale=8,
-            geometries=False,
+    srtm = ee.Image("USGS/SRTMGL1_003").select("elevation").unmask(0).toFloat()
+    elev_reducer = ee.Reducer.mean().combine(ee.Reducer.stdDev(), sharedInputs=True)
+
+    frac_by_id = {}
+    elev_by_id = {}
+    batch_size = 500
+    for start in range(0, len(ee_polys), batch_size):
+        chunk_fc = ee.FeatureCollection(ee_polys[start:start + batch_size])
+
+        frac_res = _strip_geometry_fc(
+            frac_stack.reduceRegions(
+                collection=chunk_fc,
+                reducer=ee.Reducer.mean(),
+                scale=100,
+                tileScale=8,
+            )
         ).getInfo()
-        for f in sampled.get("features", []):
+        for f in frac_res.get("features", []):
             fp = f.get("properties", {})
             if "sel_id" in fp:
-                props_by_id[int(fp["sel_id"])] = fp
+                frac_by_id[int(fp["sel_id"])] = fp
+
+        elev_res = _strip_geometry_fc(
+            srtm.reduceRegions(
+                collection=chunk_fc,
+                reducer=elev_reducer,
+                scale=100,
+                tileScale=8,
+            )
+        ).getInfo()
+        for f in elev_res.get("features", []):
+            fp = f.get("properties", {})
+            if "sel_id" in fp:
+                elev_by_id[int(fp["sel_id"])] = fp
 
     rows = []
     for idx, lat, lon in base_pts:
-        p = props_by_id.get(idx, {})
+        p = frac_by_id.get(idx, {})
+        ep = elev_by_id.get(idx, {})
+
         wc_w = float(p.get("wc_wetland") or 0.0)
         wc_t = float(p.get("wc_tree") or 0.0)
         wc_s = float(p.get("wc_shrub") or 0.0)
-        elev = float(p.get("elev_mean") or 10.0)
+        t2000 = float(p.get("tree2000") if p.get("tree2000") is not None else wc_t)
+        loss16 = float(p.get("loss_pre2016") if p.get("loss_pre2016") is not None else 0.05)
 
-        peat_proxy = float(
-            np.clip((wc_w * 2.5 + wc_s * 0.4) * (1.0 if elev < 35 else 0.15), 0.0, 1.0)
-        )
+        elev_mean_raw = ep.get("mean") if ep.get("mean") is not None else ep.get("elevation_mean")
+        elev_std_raw = ep.get("stdDev") if ep.get("stdDev") is not None else ep.get("elevation_stdDev")
+        elev = float(elev_mean_raw if elev_mean_raw is not None else 10.0)
+        elev_std = float(elev_std_raw if elev_std_raw is not None else 3.0)
+
+        # Proxy gambut berbasis proporsi wetland/shrub kontinu & elevasi datar (elev_std rendah)
+        flat_factor = 1.0 if (elev < 35.0 and elev_std < 12.0) else (0.35 if elev < 35.0 else 0.1)
+        peat_proxy = float(np.clip((wc_w * 2.5 + wc_s * 0.45) * flat_factor, 0.0, 1.0))
 
         rows.append({
             "sel_id": idx,
@@ -211,13 +277,13 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
             "wc_water": float(p.get("wc_water") or 0.0),
             "wc_wetland": wc_w,
             "wc_mangrove": float(p.get("wc_mangrove") or 0.0),
-            "loss_pre2016": 0.05,
-            "tree2000": wc_t,
+            "loss_pre2016": loss16,
+            "tree2000": t2000,
             "peat_ml": peat_proxy,
             "peat_gpm_dom": 1.0 if peat_proxy > 0.4 else 0.0,
             "peat_gpm_mosaic": 1.0 if peat_proxy > 0.2 else 0.0,
             "elev_mean": elev,
-            "elev_std": 3.0,
+            "elev_std": elev_std,
         })
 
     df = pd.DataFrame(rows)
@@ -232,37 +298,69 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
 
 @st.cache_data(ttl=3600)
 def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
-    """Tarik curah hujan CHIRPS 13 minggu terakhir (kausal obs_week = target_week - 7 hari)."""
-    obs_end = target_week - timedelta(days=1)
-    obs_start_1w = target_week - timedelta(days=7)
-    obs_start_4w = target_week - timedelta(days=28)
-    obs_start_9w = target_week - timedelta(days=63)
-    obs_start_13w = target_week - timedelta(days=91)
+    """
+    Tarik curah hujan CHIRPS 13 minggu terakhir secara kausal (obs_end = target_week - 1 hari).
+    Memperbaiki batas eksklusif filterDate(start, end_excl) serta menyesuaikan terhadap
+    latensi CHIRPS terbaru agar prediksi live tidak bernilai 0 mm palsu.
+    """
+    chirps = ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY").select("precipitation")
+    obs_end_incl = target_week - timedelta(days=1)
 
-    chirps = ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY")
-    rain_lag0 = chirps.filterDate(str(obs_start_1w), str(obs_end)).sum().rename("rain_lag0")
-    rain_4w = chirps.filterDate(str(obs_start_4w), str(obs_end)).sum().rename("rain_4w")
-    rain_9w = chirps.filterDate(str(obs_start_9w), str(obs_end)).sum().rename("rain_9w")
-    rain_13w = chirps.filterDate(str(obs_start_13w), str(obs_end)).sum().rename("rain_13w")
-    dry_4w = (
-        chirps.filterDate(str(obs_start_4w), str(obs_end))
-        .map(lambda img: img.lt(1.0))
-        .sum()
-        .rename("dry_4w")
+    # Deteksi tanggal citra CHIRPS terbaru yang tersedia di GEE
+    eff_end_incl = obs_end_incl
+    try:
+        latest_ms = (
+            chirps.limit(1, "system:time_start", False)
+            .first()
+            .get("system:time_start")
+            .getInfo()
+        )
+        if latest_ms is not None:
+            latest_chirps_date = datetime.fromtimestamp(
+                float(latest_ms) / 1000.0, tz=timezone.utc
+            ).date()
+            eff_end_incl = min(obs_end_incl, latest_chirps_date)
+    except Exception:
+        eff_end_incl = obs_end_incl
+
+    # filterDate di GEE bersifat eksklusif pada batas akhir -> +1 hari agar tepat 7/28/63/91 hari
+    eff_end_excl = eff_end_incl + timedelta(days=1)
+    start_1w = eff_end_incl - timedelta(days=6)
+    start_4w = eff_end_incl - timedelta(days=27)
+    start_9w = eff_end_incl - timedelta(days=62)
+    start_13w = eff_end_incl - timedelta(days=90)
+
+    zero_rain = ee.Image.constant(0).toFloat().rename("precipitation")
+    zero_dry = ee.Image.constant(0).toFloat().rename("dry")
+
+    def _safe_rain_sum(d_start: date, d_end_excl: date, band_name: str):
+        sub = chirps.filterDate(str(d_start), str(d_end_excl))
+        return sub.merge(ee.ImageCollection([zero_rain])).sum().rename(band_name)
+
+    rain_lag0 = _safe_rain_sum(start_1w, eff_end_excl, "rain_lag0")
+    rain_4w = _safe_rain_sum(start_4w, eff_end_excl, "rain_4w")
+    rain_9w = _safe_rain_sum(start_9w, eff_end_excl, "rain_9w")
+    rain_13w = _safe_rain_sum(start_13w, eff_end_excl, "rain_13w")
+
+    dry_sub = chirps.filterDate(str(start_4w), str(eff_end_excl)).map(
+        lambda img: img.lt(1.0).toFloat().rename("dry")
     )
+    dry_4w = dry_sub.merge(ee.ImageCollection([zero_dry])).sum().rename("dry_4w")
 
-    stack = ee.Image.cat([rain_lag0, rain_4w, rain_9w, rain_13w, dry_4w]).unmask(0)
-    all_pts = [
-        ee.Feature(ee.Geometry.Point([r.lon, r.lat]), {"sel_id": int(r.sel_id)})
-        for r in _grid_df.itertuples()
-    ]
+    stack = ee.Image.cat([rain_lag0, rain_4w, rain_9w, rain_13w, dry_4w]).unmask(0).toFloat()
+    all_polys = _build_cell_polygons(_grid_df, step_deg=0.05)
 
     recs = []
-    batch_size = 1500
-    for start in range(0, len(all_pts), batch_size):
-        chunk_fc = ee.FeatureCollection(all_pts[start:start + batch_size])
-        sampled = stack.sampleRegions(
-            collection=chunk_fc, scale=5550, tileScale=8, geometries=False
+    batch_size = 1000
+    for start in range(0, len(all_polys), batch_size):
+        chunk_fc = ee.FeatureCollection(all_polys[start:start + batch_size])
+        sampled = _strip_geometry_fc(
+            stack.reduceRegions(
+                collection=chunk_fc,
+                reducer=ee.Reducer.mean(),
+                scale=5550,
+                tileScale=8,
+            )
         ).getInfo()
         for f in sampled.get("features", []):
             p = f.get("properties", {})
@@ -275,13 +373,17 @@ def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
                     "rain_13w": float(p.get("rain_13w") or 0.0),
                     "dry_4w": float(p.get("dry_4w") or 0.0),
                 })
-    return pd.DataFrame(recs)
+
+    return pd.DataFrame(recs), eff_end_incl
 
 
 @st.cache_data(ttl=3600)
 def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
     """
     Tarik histori hotspot mingguan (104 minggu sebelum target_week) secara kausal via GEE.
+    Menggunakan reduceRegions(ee.Reducer.sum().unweighted(), scale=1000) pada kotak poligon
+    sel 0.05 derajat agar SELURUH piksel hotspot 1 km di dalam sel ikut dihitung (tidak terbuang
+    seperti pada sampleRegions scale=5550).
     """
     obs_end = target_week - timedelta(days=1)
     obs_start_104w = obs_end - timedelta(days=728)
@@ -300,7 +402,7 @@ def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_
         .select("T21")
     )
 
-    zero_band = ee.Image.constant(0).rename("det")
+    zero_band = ee.Image.constant(0).toInt16().rename("det")
 
     week_images = []
     for w in range(104):
@@ -308,39 +410,40 @@ def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_
         w_start = w_end - timedelta(days=6)
         sub_ic = (
             firms_ic.filterDate(str(w_start), str(w_end + timedelta(days=1)))
-            .map(lambda img: img.gt(0).rename("det"))
+            .map(lambda img: img.gt(0).toInt16().rename("det"))
         )
         safe_ic = sub_ic.merge(ee.ImageCollection([zero_band]))
-        cnt_img = safe_ic.sum().rename(f"w_{w}")
+        cnt_img = safe_ic.sum().toInt16().rename(f"w_{w}")
         week_images.append(cnt_img)
 
     n_cells = len(_grid_df)
     week_vals = {w: np.zeros(n_cells, dtype=np.float32) for w in range(104)}
     id_to_pos = {int(r.sel_id): idx for idx, r in enumerate(_grid_df.itertuples())}
 
-    pts = [
-        ee.Feature(ee.Geometry.Point([r.lon, r.lat]), {"sel_id": int(r.sel_id)})
-        for r in _grid_df.itertuples()
-    ]
-    pts_fc = ee.FeatureCollection(pts)
+    all_polys = _build_cell_polygons(_grid_df, step_deg=0.05)
+    batch_size = 1000
 
     for block_start in range(0, 104, 26):
         block_img = ee.Image.cat(week_images[block_start:block_start + 26])
-        sampled = block_img.sampleRegions(
-            collection=pts_fc,
-            scale=5550,
-            tileScale=8,
-            geometries=False,
-        ).getInfo()
+        for start in range(0, len(all_polys), batch_size):
+            chunk_fc = ee.FeatureCollection(all_polys[start:start + batch_size])
+            sampled = _strip_geometry_fc(
+                block_img.reduceRegions(
+                    collection=chunk_fc,
+                    reducer=ee.Reducer.sum().unweighted(),
+                    scale=1000,
+                    tileScale=8,
+                )
+            ).getInfo()
 
-        for feat in sampled.get("features", []):
-            props = feat.get("properties", {})
-            sid = props.get("sel_id")
-            if sid is None or int(sid) not in id_to_pos:
-                continue
-            pos = id_to_pos[int(sid)]
-            for w in range(block_start, block_start + 26):
-                week_vals[w][pos] = float(props.get(f"w_{w}") or 0.0)
+            for feat in sampled.get("features", []):
+                props = feat.get("properties", {})
+                sid = props.get("sel_id")
+                if sid is None or int(sid) not in id_to_pos:
+                    continue
+                pos = id_to_pos[int(sid)]
+                for w in range(block_start, block_start + 26):
+                    week_vals[w][pos] = float(props.get(f"w_{w}") or 0.0)
 
     c_w0 = week_vals[0]
     c_w1 = week_vals[1]
@@ -390,7 +493,8 @@ def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_
 @st.cache_data(ttl=3600)
 def fetch_ground_truth_week_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
     """
-    Tarik deteksi hotspot aktual dari GEE FIRMS pada minggu target [target_week, target_week + 6 hari].
+    Tarik deteksi hotspot aktual dari GEE FIRMS pada minggu target [target_week, target_week + 6 hari]
+    dengan reduceRegions(sum, scale=1000) pada poligon sel 0.05 derajat agar tidak ada hotspot terlewat.
     """
     t_start = target_week
     t_end_excl = target_week + timedelta(days=7)
@@ -402,35 +506,38 @@ def fetch_ground_truth_week_gee(_grid_df: pd.DataFrame, target_week: date, cache
         float(_grid_df["lat"].max()) + 0.1,
     ])
 
-    zero_band = ee.Image.constant(0).rename("gt_det")
+    zero_band = ee.Image.constant(0).toInt16().rename("gt_det")
     sub_ic = (
         ee.ImageCollection("FIRMS")
         .filterBounds(bbox)
         .filterDate(str(t_start), str(t_end_excl))
         .select("T21")
-        .map(lambda img: img.gt(0).rename("gt_det"))
+        .map(lambda img: img.gt(0).toInt16().rename("gt_det"))
     )
-    gt_img = sub_ic.merge(ee.ImageCollection([zero_band])).sum().rename("gt_cnt")
+    gt_img = sub_ic.merge(ee.ImageCollection([zero_band])).sum().toInt16().rename("gt_cnt")
 
-    pts = [
-        ee.Feature(ee.Geometry.Point([r.lon, r.lat]), {"sel_id": int(r.sel_id)})
-        for r in _grid_df.itertuples()
-    ]
-    sampled = gt_img.sampleRegions(
-        collection=ee.FeatureCollection(pts),
-        scale=5550,
-        tileScale=8,
-        geometries=False,
-    ).getInfo()
-
+    all_polys = _build_cell_polygons(_grid_df, step_deg=0.05)
     recs = []
-    for f in sampled.get("features", []):
-        p = f.get("properties", {})
-        if "sel_id" in p:
-            recs.append({
-                "sel_id": int(p["sel_id"]),
-                "gt_cnt": float(p.get("gt_cnt") or 0.0),
-            })
+    batch_size = 1000
+    for start in range(0, len(all_polys), batch_size):
+        chunk_fc = ee.FeatureCollection(all_polys[start:start + batch_size])
+        sampled = _strip_geometry_fc(
+            gt_img.reduceRegions(
+                collection=chunk_fc,
+                reducer=ee.Reducer.sum().unweighted(),
+                scale=1000,
+                tileScale=8,
+            )
+        ).getInfo()
+
+        for f in sampled.get("features", []):
+            p = f.get("properties", {})
+            if "sel_id" in p:
+                val = p.get("gt_cnt") if p.get("gt_cnt") is not None else p.get("sum")
+                recs.append({
+                    "sel_id": int(p["sel_id"]),
+                    "gt_cnt": float(val or 0.0),
+                })
     return pd.DataFrame(recs)
 
 
@@ -679,8 +786,8 @@ def buat_kml_google_earth(df_top: pd.DataFrame, nama_wilayah: str, target_week: 
 # ==============================================================================
 st.title("🔥 FIRLENS — Karhutla Heatmap & Early Warning (v10.6)")
 st.caption(
-    "Model XGBoost *Location-Agnostic* (55 fitur lengkap + histori GEE FIRMS, bebas *data leakage*) dengan "
-    "**Polygon Masking Daratan**, **Google Earth Engine**, dan **Evaluasi Hit Rate (Exact & Radius Tetangga)**."
+    "Model XGBoost *Location-Agnostic* (55 fitur lengkap + agregasi poligon sel `reduceRegions` GEE) dengan "
+    "**Polygon Masking Daratan**, **WorldCover/Hansen/SRTM/CHIRPS**, dan **Evaluasi Hit Rate**."
 )
 
 with st.sidebar:
@@ -744,8 +851,9 @@ with tab_peta:
         st.info("Silakan muat bundel model `model_v10_6_agnostic_bundle.zip` di sidebar terlebih dahulu.")
     elif run_btn or "hasil_pred" in st.session_state:
         if run_btn:
-            with st.spinner(f"Memproses grid daratan asli untuk {wilayah}, histori GEE & 55 fitur..."):
+            with st.spinner(f"Memproses grid daratan asli untuk {wilayah}, agregasi poligon GEE & 55 fitur..."):
                 grid_df, stat_df, cuaca_df, hist_df, gt_df = None, None, None, None, None
+                chirps_eff_date = None
                 need_gee = use_gee or use_hist_gee or (gt_source == "Otomatis dari GEE FIRMS (tanggal lampau)")
                 ok_gee, msg_gee = init_gee() if need_gee else (False, "GEE dimatikan.")
 
@@ -759,7 +867,9 @@ with tab_peta:
                     if ok_gee:
                         try:
                             grid_df, stat_df = fetch_grid_and_static_gee(wilayah)
-                            st.toast(f"Grid daratan & tutupan lahan {wilayah} ditarik dari GEE ({len(grid_df)} sel).")
+                            st.toast(
+                                f"Grid daratan & proporsi tutupan lahan {wilayah} ditarik via reduceRegions ({len(grid_df)} sel)."
+                            )
                         except Exception as e:
                             st.error(f"Gagal menarik grid poligon {wilayah} dari GEE: {e}")
                             st.stop()
@@ -774,15 +884,26 @@ with tab_peta:
 
                 if use_gee and ok_gee:
                     try:
-                        cuaca_df = fetch_chirps_gee(grid_df, target_week, f"{wilayah}_{target_week}")
-                        st.toast(f"Curah hujan CHIRPS GEE berhasil ditarik ({len(cuaca_df)} sel).")
+                        cuaca_df, chirps_eff_date = fetch_chirps_gee(
+                            grid_df, target_week, f"v2_{wilayah}_{target_week}"
+                        )
+                        obs_ideal = target_week - timedelta(days=1)
+                        if chirps_eff_date < obs_ideal:
+                            st.info(
+                                f"ℹ️ Latensi CHIRPS terdeteksi: data harian CHIRPS GEE terbaru tersedia s.d. "
+                                f"**{chirps_eff_date}** (menggeser jendela 1w–13w dari {obs_ideal} agar curah hujan tidak 0 mm palsu)."
+                            )
+                        else:
+                            st.toast(f"Curah hujan CHIRPS GEE berhasil ditarik s.d. {chirps_eff_date} ({len(cuaca_df)} sel).")
                     except Exception as e:
                         st.warning(f"CHIRPS GEE gagal ditarik, memakai baseline cuaca netral: {e}")
 
                 if use_hist_gee and ok_gee:
                     try:
-                        hist_df = fetch_history_hotspots_gee(grid_df, target_week, f"hist_{wilayah}_{target_week}")
-                        st.toast("Fitur histori hotspot (lag, sum26, weeks_since & EWMA) berhasil ditarik dari GEE.")
+                        hist_df = fetch_history_hotspots_gee(
+                            grid_df, target_week, f"v2_hist_{wilayah}_{target_week}"
+                        )
+                        st.toast("Fitur histori hotspot (agregasi poligon 1 km) berhasil ditarik dari GEE.")
                     except Exception as e:
                         st.warning(f"Histori GEE gagal ditarik, memakai fallback deterministik: {e}")
 
@@ -834,10 +955,12 @@ with tab_peta:
                 elif gt_source == "Otomatis dari GEE FIRMS (tanggal lampau)":
                     if ok_gee and (target_week + timedelta(days=6) < date.today()):
                         try:
-                            gt_df = fetch_ground_truth_week_gee(grid_df, target_week, f"gt_{wilayah}_{target_week}")
+                            gt_df = fetch_ground_truth_week_gee(
+                                grid_df, target_week, f"v2_gt_{wilayah}_{target_week}"
+                            )
                             hasil = hasil.merge(gt_df, on="sel_id", how="left").fillna({"gt_cnt": 0.0})
                             has_gt = True
-                            gt_label_src = "GEE FIRMS"
+                            gt_label_src = "GEE FIRMS (Poligon 1 km)"
                         except Exception as e:
                             st.warning(f"Ground truth GEE minggu target gagal ditarik: {e}")
 
@@ -891,7 +1014,11 @@ with tab_peta:
                 for di in (-1, 0, 1)
                 for dj in (-1, 0, 1)
             }
-            gt_in_nb = gt_cells_df.apply(lambda r: (r["i_lat"], r["i_lon"]) in top_nb_set, axis=1) if len(gt_cells_df) > 0 else pd.Series(dtype=bool)
+            gt_in_nb = (
+                gt_cells_df.apply(lambda r: (r["i_lat"], r["i_lon"]) in top_nb_set, axis=1)
+                if len(gt_cells_df) > 0
+                else pd.Series(dtype=bool)
+            )
             hit_sel_nb = int(gt_in_nb.sum()) if len(gt_in_nb) > 0 else 0
             hit_titik_nb = int(gt_cells_df.loc[gt_in_nb, "gt_cnt"].sum()) if len(gt_in_nb) > 0 else 0
 
@@ -927,12 +1054,6 @@ with tab_peta:
                 f"{lift_k:.1f}x",
                 delta=f"Baseline acak: {baseline_random:.2f}%",
             )
-            if gt_label_src == "GEE FIRMS" and total_sel_terbakar <= 3:
-                st.info(
-                    "💡 Koleksi `FIRMS` di GEE hanya mencatat sedikit sel aktif pada minggu ini. "
-                    "Untuk evaluasi lebih lengkap pada tahun 2024–2026, pilih **Upload CSV Hotspot (NASA FIRMS / SiPongi+)** "
-                    "di sidebar dan unggah file CSV *hotspot* yang diunduh langsung dari portal NASA FIRMS atau SiPongi+."
-                )
         elif gt_source == "Otomatis dari GEE FIRMS (tanggal lampau)" and (t_aktif + timedelta(days=6) >= date.today()):
             st.info(
                 f"ℹ️ Minggu target **{t_aktif} s.d. {t_aktif + timedelta(days=6)}** belum selesai sepenuhnya, "
