@@ -26,7 +26,7 @@ except ImportError:
 # KONFIGURASI HALAMAN
 # ==============================================================================
 st.set_page_config(
-    page_title="FIRLENS — Karhutla Heatmap & Early Warning (v10.6)",
+    page_title="FIRLENS — Karhutla Heatmap & Early Warning (v11.1)",
     page_icon="🔥",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -41,16 +41,50 @@ PROVINSI_GAUL = {
     "Kalimantan Tengah": "Kalimantan Tengah",
 }
 
+FITUR_V11_BARU = {
+    "vpd_lag0", "vpd_4w", "tmax_lag0", "wind_lag0",
+    "soil_moist_lag0", "soil_moist_delta4w",
+    "ndmi_lag0", "ndmi_delta4w",
+    "peat_x_vpd", "peat_x_dry_soil", "shrub_x_vpd", "rain_ratio_1w_13w",
+}
+
 # ==============================================================================
-# 1. LOADER MODEL & DATA STATIS LOKAL (RIAU)
+# 1. LOADER MODEL (AUTO-DETECT v11.1 / v11 / v10.6), KALIBRATOR & STATIS LOKAL
 # ==============================================================================
+def _detect_default_artifact_dir() -> str:
+    for cand in ["artifacts_v11_1", "artifacts_v11", "artifacts_v10_6"]:
+        p = Path(cand)
+        if p.exists() and any(p.glob("metadata*.json")):
+            return cand
+    return "artifacts_v11_1"
+
+
 @st.cache_resource
 def load_model_from_dir(artifact_dir: str):
     base = Path(artifact_dir)
-    model_path = base / "xgb_hotspot_v10_6_agnostic.json"
-    meta_path = base / "metadata_v10_6.json"
+    if not base.exists():
+        return None, None, {}
 
-    if not model_path.exists() or not meta_path.exists():
+    # Prioritaskan bundel v11.1 -> v11 -> v10.6 -> fallback glob generik
+    candidate_pairs = [
+        ("xgb_hotspot_v11_1_multiprov.json", "metadata_v11_1.json"),
+        ("xgb_hotspot_v11_multiprov.json", "metadata_v11.json"),
+        ("xgb_hotspot_v10_6_agnostic.json", "metadata_v10_6.json"),
+    ]
+    model_path, meta_path = None, None
+    for m_name, meta_name in candidate_pairs:
+        mp, mtp = base / m_name, base / meta_name
+        if mp.exists() and mtp.exists():
+            model_path, meta_path = mp, mtp
+            break
+
+    if model_path is None:
+        m_files = sorted(base.glob("xgb_*.json"))
+        mt_files = sorted(base.glob("metadata*.json"))
+        if m_files and mt_files:
+            model_path, meta_path = m_files[0], mt_files[0]
+
+    if model_path is None or meta_path is None:
         return None, None, {}
 
     with open(meta_path, "r", encoding="utf-8") as f:
@@ -60,16 +94,51 @@ def load_model_from_dir(artifact_dir: str):
     mdl.load_model(str(model_path))
 
     extras = {}
-    for key, fname in [
-        ("feat_imp", "feature_importance_v10_6.csv"),
-        ("val_temp", "validasi_temporal_v10_6.csv"),
-        ("val_spat", "validasi_spasial_v10_6.csv"),
-    ]:
-        p = base / fname
-        if p.exists():
-            extras[key] = pd.read_csv(p)
+    extra_candidates = {
+        "feat_imp": ["feature_importance_v11_1.csv", "feature_importance_v11.csv", "feature_importance_v10_6.csv"],
+        "val_temp": ["validasi_temporal_v11_1.csv", "validasi_temporal_v11.csv", "validasi_temporal_v10_6.csv"],
+        "val_lopo": ["validasi_lopo_v11_1.csv", "validasi_lopo_v11.csv"],
+        "val_spat": ["validasi_spasial_v10_6.csv"],
+        "ablation": ["ablation_v11_1.csv"],
+        "sim_fa": ["simulasi_false_alarm_2025_v11_1.csv"],
+    }
+    for key, fnames in extra_candidates.items():
+        for fname in fnames:
+            p = base / fname
+            if p.exists():
+                extras[key] = pd.read_csv(p)
+                break
 
     return mdl, meta, extras
+
+
+def apply_calibrator(raw_prob: np.ndarray, cal_dict: dict) -> np.ndarray:
+    """
+    Menerapkan kalibrator probabilitas pure-JSON (Beta / Platt / Isotonic / Raw)
+    tanpa ketergantungan versi scikit-learn atau pickle.
+    """
+    eps = 1e-6
+    p = np.clip(np.asarray(raw_prob, dtype=np.float64), eps, 1.0 - eps)
+    if not cal_dict:
+        return p.astype(np.float32)
+    method = str(cal_dict.get("method", "raw")).lower()
+    if method == "beta":
+        z = float(cal_dict["a"]) * np.log(p) - float(cal_dict["b"]) * np.log(1.0 - p) + float(cal_dict["c"])
+        return (1.0 / (1.0 + np.exp(-np.clip(z, -30.0, 30.0)))).astype(np.float32)
+    if method == "platt":
+        logit = np.log(p / (1.0 - p))
+        z = float(cal_dict["coef"]) * logit + float(cal_dict["intercept"])
+        return (1.0 / (1.0 + np.exp(-np.clip(z, -30.0, 30.0)))).astype(np.float32)
+    if method == "isotonic" and "x_knots" in cal_dict and "y_knots" in cal_dict:
+        return np.interp(p, cal_dict["x_knots"], cal_dict["y_knots"]).astype(np.float32)
+    return p.astype(np.float32)
+
+
+def model_requires_v11_weather(meta: dict) -> bool:
+    if not meta:
+        return False
+    feats = set(meta.get("features", []))
+    return len(feats & FITUR_V11_BARU) > 0
 
 
 @st.cache_data
@@ -86,6 +155,13 @@ def load_local_riau_static(data_dir: str = "data"):
 
 def extract_uploaded_bundle(uploaded_zip, target_dir: Path):
     target_dir.mkdir(parents=True, exist_ok=True)
+    # Bersihkan artefak versi lama di folder target agar tidak bentrok saat ganti bundel (v10.6 <-> v11.1)
+    for pattern in ("xgb_*.json", "metadata*.json", "*.csv"):
+        for old_f in target_dir.glob(pattern):
+            try:
+                old_f.unlink()
+            except OSError:
+                pass
     with zipfile.ZipFile(io.BytesIO(uploaded_zip.read()), "r") as zf:
         zf.extractall(target_dir)
 
@@ -387,6 +463,248 @@ def fetch_chirps_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
     return pd.DataFrame(recs), eff_end_incl
 
 
+def _causal_fill_5w(mat: np.ndarray, default_val: float) -> np.ndarray:
+    """
+    Mengisi nilai NaN pada matriks (N_cells, 5_weeks) di mana kolom 0 = minggu terbaru (lag0)
+    dan kolom 4 = 4 minggu sebelumnya secara kausal (maju dari w=4 -> w=0 + median spasial).
+    Identik dengan `_causal_ffill_matrix` pada pipeline training v11.1.
+    """
+    out = mat.astype(np.float32, copy=True)
+    n_cells, n_w = out.shape
+    has_prev = np.zeros(n_cells, dtype=bool)
+    prev = np.full(n_cells, default_val, dtype=np.float32)
+    for w in range(n_w - 1, -1, -1):
+        col = out[:, w]
+        nan_mask = np.isnan(col)
+        if nan_mask.all():
+            out[:, w] = prev
+        else:
+            if nan_mask.any():
+                med_w = float(np.nanmedian(col))
+                fill_vals = np.where(has_prev, prev, med_w)
+                col[nan_mask] = fill_vals[nan_mask]
+            out[:, w] = col
+            valid_now = ~nan_mask
+            prev = np.where(valid_now, col, prev)
+            has_prev |= valid_now
+    return out
+
+
+@st.cache_data(ttl=3600)
+def fetch_era5_fire_weather_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
+    """
+    Tarik 6 fitur cuaca pengering dari ECMWF/ERA5_LAND/DAILY_AGGR (5 minggu kausal):
+      vpd_lag0, vpd_4w, tmax_lag0, wind_lag0, soil_moist_lag0, soil_moist_delta4w.
+    Otomatis mendeteksi latensi citra ERA5 terbaru agar tidak menghasilkan 0/NaN palsu.
+    """
+    era5_all = ee.ImageCollection("ECMWF/ERA5_LAND/DAILY_AGGR").select([
+        "temperature_2m",
+        "temperature_2m_max",
+        "dewpoint_temperature_2m",
+        "u_component_of_wind_10m",
+        "v_component_of_wind_10m",
+        "volumetric_soil_water_layer_1",
+    ])
+    obs_end_incl = target_week - timedelta(days=1)
+
+    eff_end_incl = obs_end_incl
+    try:
+        latest_ms = (
+            era5_all.limit(1, "system:time_start", False)
+            .first()
+            .get("system:time_start")
+            .getInfo()
+        )
+        if latest_ms is not None:
+            latest_era5_date = datetime.fromtimestamp(
+                float(latest_ms) / 1000.0, tz=timezone.utc
+            ).date()
+            eff_end_incl = min(obs_end_incl, latest_era5_date)
+    except Exception:
+        eff_end_incl = obs_end_incl
+
+    start_5w = eff_end_incl - timedelta(days=34)
+    era5 = era5_all.filterDate(str(start_5w), str(eff_end_incl + timedelta(days=1)))
+
+    def _compute_daily_fire_weather(img):
+        t_c = img.select("temperature_2m").subtract(273.15)
+        td_c = img.select("dewpoint_temperature_2m").subtract(273.15)
+        es = t_c.multiply(17.27).divide(t_c.add(237.3)).exp().multiply(0.6108)
+        ea = td_c.multiply(17.27).divide(td_c.add(237.3)).exp().multiply(0.6108)
+        vpd = es.subtract(ea).max(0).rename("vpd")
+        tmax = img.select("temperature_2m_max").subtract(273.15).rename("tmax")
+        u10 = img.select("u_component_of_wind_10m")
+        v10 = img.select("v_component_of_wind_10m")
+        wind = u10.pow(2).add(v10.pow(2)).sqrt().rename("wind")
+        sm = img.select("volumetric_soil_water_layer_1").rename("sm")
+        return ee.Image.cat([vpd, tmax, wind, sm]).toFloat().copyProperties(img, ["system:time_start"])
+
+    masked_fw = (
+        ee.Image.constant([0.0, 0.0, 0.0, 0.0])
+        .toFloat()
+        .updateMask(ee.Image.constant(0))
+        .rename(["vpd", "tmax", "wind", "sm"])
+    )
+
+    week_imgs = []
+    for w in range(5):
+        w_end_incl = eff_end_incl - timedelta(days=w * 7)
+        w_start = w_end_incl - timedelta(days=6)
+        w_end_excl = w_end_incl + timedelta(days=1)
+        sub = era5.filterDate(str(w_start), str(w_end_excl)).map(_compute_daily_fire_weather)
+        mean_img = ee.Image(
+            ee.Algorithms.If(sub.size().gt(0), sub.mean(), masked_fw)
+        ).rename([f"vpd_{w}", f"tmax_{w}", f"wind_{w}", f"sm_{w}"])
+        week_imgs.append(mean_img)
+
+    stack = ee.Image.cat(week_imgs)
+    all_polys = _build_cell_polygons(_grid_df, step_deg=0.05)
+    n_cells = len(_grid_df)
+    id_to_pos = {int(r.sel_id): idx for idx, r in enumerate(_grid_df.itertuples())}
+
+    vpd_m = np.full((n_cells, 5), np.nan, dtype=np.float32)
+    tmax_m = np.full((n_cells, 5), np.nan, dtype=np.float32)
+    wind_m = np.full((n_cells, 5), np.nan, dtype=np.float32)
+    sm_m = np.full((n_cells, 5), np.nan, dtype=np.float32)
+
+    for start in range(0, len(all_polys), 1000):
+        chunk_fc = ee.FeatureCollection(all_polys[start:start + 1000])
+        sampled = _strip_geometry_fc(
+            stack.reduceRegions(
+                collection=chunk_fc,
+                reducer=ee.Reducer.mean(),
+                scale=11132,
+                tileScale=8,
+            )
+        ).getInfo()
+        for f in sampled.get("features", []):
+            p = f.get("properties", {})
+            sid = p.get("sel_id")
+            if sid is None or int(sid) not in id_to_pos:
+                continue
+            pos = id_to_pos[int(sid)]
+            for w in range(5):
+                v = p.get(f"vpd_{w}")
+                tm = p.get(f"tmax_{w}")
+                wd = p.get(f"wind_{w}")
+                sm = p.get(f"sm_{w}")
+                if v is not None:
+                    vpd_m[pos, w] = float(v)
+                if tm is not None:
+                    tmax_m[pos, w] = float(tm)
+                if wd is not None:
+                    wind_m[pos, w] = float(wd)
+                if sm is not None:
+                    sm_m[pos, w] = float(sm)
+
+    vpd_m = _causal_fill_5w(vpd_m, default_val=0.5)
+    tmax_m = _causal_fill_5w(tmax_m, default_val=29.5)
+    wind_m = _causal_fill_5w(wind_m, default_val=1.5)
+    sm_m = _causal_fill_5w(sm_m, default_val=0.40)
+
+    df_out = pd.DataFrame({
+        "sel_id": _grid_df["sel_id"].to_numpy(),
+        "vpd_lag0": vpd_m[:, 0],
+        "vpd_4w": vpd_m[:, 0:4].mean(axis=1),
+        "tmax_lag0": tmax_m[:, 0],
+        "wind_lag0": wind_m[:, 0],
+        "soil_moist_lag0": sm_m[:, 0],
+        "soil_moist_delta4w": sm_m[:, 0] - sm_m[:, 1:5].mean(axis=1),
+    })
+    return df_out, eff_end_incl
+
+
+@st.cache_data(ttl=3600)
+def fetch_modis_ndmi_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
+    """
+    Tarik 2 fitur kelembapan vegetasi dari MODIS/061/MOD09A1 (komposit 8-hari bebas awan StateQA):
+      ndmi_lag0, ndmi_delta4w (5 minggu kausal, identik dengan pipeline training v11.1).
+    """
+    bbox = ee.Geometry.Rectangle([
+        float(_grid_df["lon"].min()) - 0.1,
+        float(_grid_df["lat"].min()) - 0.1,
+        float(_grid_df["lon"].max()) + 0.1,
+        float(_grid_df["lat"].max()) + 0.1,
+    ])
+    mod_all = (
+        ee.ImageCollection("MODIS/061/MOD09A1")
+        .filterBounds(bbox)
+        .select(["sur_refl_b02", "sur_refl_b06", "StateQA"])
+    )
+    obs_end_incl = target_week - timedelta(days=1)
+
+    eff_end_incl = obs_end_incl
+    try:
+        latest_ms = (
+            mod_all.limit(1, "system:time_start", False)
+            .first()
+            .get("system:time_start")
+            .getInfo()
+        )
+        if latest_ms is not None:
+            latest_start = datetime.fromtimestamp(
+                float(latest_ms) / 1000.0, tz=timezone.utc
+            ).date()
+            eff_end_incl = min(obs_end_incl, latest_start + timedelta(days=7))
+    except Exception:
+        eff_end_incl = obs_end_incl
+
+    start_fetch = eff_end_incl - timedelta(days=45)
+    mod09 = mod_all.filterDate(str(start_fetch), str(eff_end_incl + timedelta(days=1)))
+
+    def _mask_and_ndmi(img):
+        qa = img.select("StateQA")
+        clear_cloud = qa.bitwiseAnd(3).eq(0).Or(qa.bitwiseAnd(3).eq(3))
+        clear_shadow = qa.bitwiseAnd(4).eq(0)
+        ndmi = img.normalizedDifference(["sur_refl_b02", "sur_refl_b06"]).rename("ndmi")
+        return ndmi.updateMask(clear_cloud.And(clear_shadow)).toFloat().copyProperties(img, ["system:time_start"])
+
+    masked_empty = ee.Image.constant(0).toFloat().updateMask(ee.Image.constant(0)).rename("ndmi")
+
+    week_imgs = []
+    for w in range(5):
+        w_end_incl = eff_end_incl - timedelta(days=w * 7)
+        w_start = w_end_incl - timedelta(days=6)
+        sub = mod09.filterDate(str(w_start - timedelta(days=8)), str(w_end_incl + timedelta(days=1))).map(_mask_and_ndmi)
+        med = ee.Image(ee.Algorithms.If(sub.size().gt(0), sub.median(), masked_empty)).rename(f"ndmi_{w}")
+        week_imgs.append(med)
+
+    stack = ee.Image.cat(week_imgs)
+    all_polys = _build_cell_polygons(_grid_df, step_deg=0.05)
+    n_cells = len(_grid_df)
+    id_to_pos = {int(r.sel_id): idx for idx, r in enumerate(_grid_df.itertuples())}
+    ndmi_m = np.full((n_cells, 5), np.nan, dtype=np.float32)
+
+    for start in range(0, len(all_polys), 1000):
+        chunk_fc = ee.FeatureCollection(all_polys[start:start + 1000])
+        sampled = _strip_geometry_fc(
+            stack.reduceRegions(
+                collection=chunk_fc,
+                reducer=ee.Reducer.mean(),
+                scale=1000,
+                tileScale=8,
+            )
+        ).getInfo()
+        for f in sampled.get("features", []):
+            p = f.get("properties", {})
+            sid = p.get("sel_id")
+            if sid is None or int(sid) not in id_to_pos:
+                continue
+            pos = id_to_pos[int(sid)]
+            for w in range(5):
+                val = p.get(f"ndmi_{w}")
+                if val is not None:
+                    ndmi_m[pos, w] = float(val)
+
+    ndmi_m = _causal_fill_5w(ndmi_m, default_val=0.30)
+    df_out = pd.DataFrame({
+        "sel_id": _grid_df["sel_id"].to_numpy(),
+        "ndmi_lag0": ndmi_m[:, 0],
+        "ndmi_delta4w": ndmi_m[:, 0] - ndmi_m[:, 1:5].mean(axis=1),
+    })
+    return df_out, eff_end_incl
+
+
 @st.cache_data(ttl=3600)
 def fetch_history_hotspots_gee(_grid_df: pd.DataFrame, target_week: date, cache_key: str):
     """
@@ -632,12 +950,14 @@ def bangun_fitur_bersih(
     grid_df: pd.DataFrame,
     stat_df: pd.DataFrame,
     target_week: date,
-    fitur_55: list,
+    fitur_model: list,
     cuaca_df: pd.DataFrame = None,
     firms_df: pd.DataFrame = None,
     hist_df: pd.DataFrame = None,
+    era5_df: pd.DataFrame = None,
+    ndmi_df: pd.DataFrame = None,
 ):
-    """Merakit 55 fitur v10.6 secara deterministik dengan histori lengkap (GEE FIRMS + FIRMS live)."""
+    """Merakit 67 fitur v11.1 (55 dasar + 12 cuaca pengering & NDMI) secara deterministik dan kausal."""
     df = grid_df.merge(stat_df, on="sel_id", how="left").fillna(0.0)
     n_cells = len(df)
     W1_sum, W1_mean = buat_matriks_tetangga(grid_df, radius=1, exclude_inner=0)
@@ -746,8 +1066,42 @@ def bangun_fitur_bersih(
     df["reg_act_rate_lag0"] = float((cnt_lag0 > 0).sum()) / float(n_cells)
     df["reg_cnt_per_cell_sum4"] = float(df["cnt_sum4"].sum()) / float(n_cells)
 
-    for c in fitur_55:
-        df[c] = df[c].astype(np.float32)
+    # 12 Fitur Baru v11 (ERA5-Land, MODIS NDMI & Interaksi Bahan Bakar x Atmosfer)
+    if era5_df is not None and len(era5_df) > 0:
+        df = df.merge(era5_df, on="sel_id", how="left")
+    else:
+        df["vpd_lag0"] = 0.5
+        df["vpd_4w"] = 0.5
+        df["tmax_lag0"] = 29.5
+        df["wind_lag0"] = 1.5
+        df["soil_moist_lag0"] = 0.40
+        df["soil_moist_delta4w"] = 0.0
+
+    df["vpd_lag0"] = df["vpd_lag0"].fillna(0.5)
+    df["vpd_4w"] = df["vpd_4w"].fillna(0.5)
+    df["tmax_lag0"] = df["tmax_lag0"].fillna(29.5)
+    df["wind_lag0"] = df["wind_lag0"].fillna(1.5)
+    df["soil_moist_lag0"] = df["soil_moist_lag0"].fillna(0.40)
+    df["soil_moist_delta4w"] = df["soil_moist_delta4w"].fillna(0.0)
+
+    if ndmi_df is not None and len(ndmi_df) > 0:
+        df = df.merge(ndmi_df, on="sel_id", how="left")
+    else:
+        df["ndmi_lag0"] = 0.30
+        df["ndmi_delta4w"] = 0.0
+
+    df["ndmi_lag0"] = df["ndmi_lag0"].fillna(0.30)
+    df["ndmi_delta4w"] = df["ndmi_delta4w"].fillna(0.0)
+
+    df["peat_x_vpd"] = df["peat_ml"] * df["vpd_lag0"]
+    df["peat_x_dry_soil"] = df["peat_ml"] * (1.0 - np.clip(df["soil_moist_lag0"], 0.0, 1.0))
+    df["shrub_x_vpd"] = df["wc_shrub"] * df["vpd_lag0"]
+    df["rain_ratio_1w_13w"] = df["rain_lag0"] / (df["rain_13w"] / 13.0 + 1.0)
+
+    for c in fitur_model:
+        if c not in df.columns:
+            df[c] = 0.0
+        df[c] = df[c].fillna(0.0).astype(np.float32)
 
     return df
 
@@ -976,7 +1330,7 @@ def simulasi_ambang_probabilitas(
     baseline_random = (total_sel_terbakar / float(total_cells)) * 100.0
     max_prob_pct = float(cand_df["prob_risiko"].max() * 100.0) if len(cand_df) > 0 else 0.0
 
-    base_grid = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 35.0]
+    base_grid = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 50.0]
     eff_rounded = round(float(eff_th_pct), 2)
     if eff_rounded > 0:
         base_grid.append(eff_rounded)
@@ -1057,7 +1411,9 @@ def buat_kml_google_earth(df_alert: pd.DataFrame, nama_wilayah: str, target_week
         <b>Akumulasi 26w:</b> {int(r.cnt_sum26)} titik<br/>
         <b>EWMA Histori:</b> {r.hist_rate_ewma:.3f}<br/>
         <b>Hujan 1 Minggu Lalu:</b> {r.rain_lag0:.1f} mm<br/>
-        <b>Hari Kering (4w):</b> {r.dry_4w:.0f} hari
+        <b>Hari Kering (4w):</b> {r.dry_4w:.0f} hari<br/>
+        <b>VPD / Tmax (1w):</b> {getattr(r, "vpd_lag0", 0.0):.2f} kPa / {getattr(r, "tmax_lag0", 0.0):.1f} °C<br/>
+        <b>Soil Moist / NDMI:</b> {getattr(r, "soil_moist_lag0", 0.0):.3f} / {getattr(r, "ndmi_lag0", 0.0):.3f}
       ]]></description>
       <Point>
         <coordinates>{r.lon},{r.lat},0</coordinates>
@@ -1076,29 +1432,52 @@ def buat_kml_google_earth(df_alert: pd.DataFrame, nama_wilayah: str, target_week
 # ==============================================================================
 # 7. ANTARMUKA STREAMLIT (UI)
 # ==============================================================================
-st.title("🔥 FIRLENS — Karhutla Heatmap & Early Warning (v10.6)")
-st.caption(
-    "Model XGBoost *Location-Agnostic* (55 fitur + `reduceRegions` GEE) dengan **Ambang Adaptif (∑p & Rasio Puncak)**, "
-    "**Slider Presisi 0.5%**, **Guardrail Fisik**, dan **Klaster Zona Siaga**."
-)
-
 with st.sidebar:
     st.header("⚙️ Pengaturan Model & Lokasi")
 
-    artifact_dir = st.text_input("Folder Artefak Model v10.6", value="artifacts_v10_6")
+    default_art_dir = _detect_default_artifact_dir()
+    artifact_dir = st.text_input("Folder Artefak Model (v11.1 / v10.6)", value=default_art_dir)
     uploaded_zip = st.file_uploader(
-        "Atau Upload `model_v10_6_agnostic_bundle.zip`", type=["zip"]
+        "Atau Upload Bundel `.zip` (mis. `model_v11_1d_safemono_bundle.zip`)", type=["zip"]
     )
     if uploaded_zip is not None:
         extract_uploaded_bundle(uploaded_zip, Path(artifact_dir))
         st.cache_resource.clear()
-        st.success("Bundel model berhasil diekstrak!")
+        st.success("Bundel model berhasil diekstrak & diperbarui!")
 
     model, meta, extras = load_model_from_dir(artifact_dir)
+    is_v11_model = model_requires_v11_weather(meta)
+    cal_dict = meta.get("calibrator") if meta is not None else None
+    has_calibrator = bool(cal_dict and str(cal_dict.get("method", "raw")).lower() != "raw")
+
     if model is None:
         st.warning(f"Artefak belum ditemukan di `{artifact_dir}/`.")
     else:
-        st.success(f"Model aktif: `{meta['model_name']}` ({meta['n_features']} fitur)")
+        cal_tag = f" | Kalibrasi: `{cal_dict['method']}`" if has_calibrator else ""
+        st.success(f"Model aktif: `{meta['model_name']}` ({meta['n_features']} fitur{cal_tag})")
+
+    use_calibration = True
+    if has_calibrator:
+        use_calibration = st.checkbox(
+            f"Terapkan Kalibrasi Probabilitas ({cal_dict['method'].title()})",
+            value=True,
+            help="Menyelaraskan probabilitas model dengan peluang kejadian aktual (menurunkan ECE tanpa mengubah ranking).",
+        )
+
+aktif_ver = meta.get("version", "10.6") if meta is not None else "11.1"
+st.title(f"🔥 FIRLENS — Karhutla Heatmap & Early Warning (v{aktif_ver})")
+if is_v11_model:
+    st.caption(
+        "Model XGBoost **Multi-Provinsi (67 fitur + Safe Monotone + ERA5-Land VPD/Soil Moisture + MODIS NDMI + Kalibrasi Beta)** "
+        "dengan **Ambang Adaptif**, **Guardrail Fisik**, dan **Klaster Zona Siaga**."
+    )
+else:
+    st.caption(
+        "Model XGBoost *Location-Agnostic* (55 fitur + `reduceRegions` GEE) dengan **Ambang Adaptif (∑p & Rasio Puncak)**, "
+        "**Slider Presisi 0.5%**, **Guardrail Fisik**, dan **Klaster Zona Siaga**."
+    )
+
+with st.sidebar:
 
     st.divider()
     wilayah = st.selectbox("Pilih Provinsi", list(PROVINSI_GAUL.keys()))
@@ -1210,6 +1589,11 @@ with st.sidebar:
     st.divider()
     st.subheader("🛰️ Sumber Data & Histori")
     use_gee = st.checkbox("Gunakan GEE (Batas Provinsi, Lahan & CHIRPS)", value=True)
+    use_v11_weather_gee = st.checkbox(
+        "Tarik Cuaca Pengering ERA5-Land (VPD, Tmax, Angin, SoilMoist) & MODIS NDMI",
+        value=True if (model is None or is_v11_model) else False,
+        help="Wajib aktif untuk model v11 / v11.1 (67 fitur) agar distribusi fitur identik dengan data training.",
+    )
     use_hist_gee = st.checkbox("Tarik Fitur Histori Hotspot dari GEE (Lag1..3, Sum26 & EWMA)", value=True)
     is_recent_target = target_week >= (date.today() - timedelta(days=5))
     use_firms = st.checkbox(
@@ -1238,20 +1622,27 @@ with st.sidebar:
 
     run_btn = st.button("🚀 Jalankan Prediksi Risiko", type="primary", use_container_width=True)
 
-tab_peta, tab_info = st.tabs(["🗺️ Peta Risiko, False Alarm & Simulasi", "📊 Evaluasi & Info Model v10.6"])
+tab_peta, tab_info = st.tabs(["🗺️ Peta Risiko, False Alarm & Simulasi", f"📊 Evaluasi & Info Model v{aktif_ver}"])
 
 with tab_peta:
     if model is None:
-        st.info("Silakan muat bundel model `model_v10_6_agnostic_bundle.zip` di sidebar terlebih dahulu.")
+        st.info("Silakan muat bundel model `.zip` (misalnya `model_v11_1d_safemono_bundle.zip`) di sidebar terlebih dahulu.")
     elif run_btn or "hasil_pred" in st.session_state:
         if run_btn:
-            with st.spinner(f"Memproses grid daratan asli untuk {wilayah}, agregasi poligon GEE & 55 fitur..."):
-                grid_df, stat_df, cuaca_df, hist_df, gt_df = None, None, None, None, None
-                chirps_eff_date = None
-                need_gee = use_gee or use_hist_gee or (gt_source == "Otomatis dari GEE FIRMS (tanggal lampau)")
+            n_feat_lbl = meta.get("n_features", len(meta["features"]))
+            with st.spinner(f"Memproses grid daratan asli untuk {wilayah}, agregasi poligon GEE & {n_feat_lbl} fitur..."):
+                grid_df, stat_df, cuaca_df, era5_df, ndmi_df, hist_df, gt_df = None, None, None, None, None, None, None
+                chirps_eff_date, era5_eff_date, ndmi_eff_date = None, None, None
+                need_gee = (
+                    use_gee
+                    or use_v11_weather_gee
+                    or use_hist_gee
+                    or (gt_source == "Otomatis dari GEE FIRMS (tanggal lampau)")
+                )
                 ok_gee, msg_gee = init_gee() if need_gee else (False, "GEE dimatikan.")
 
-                if wilayah == "Riau":
+                # Untuk model v11/v11.1, prioritaskan grid GEE untuk SEMUA provinsi (termasuk Riau) agar zero train-serving skew
+                if wilayah == "Riau" and (not is_v11_model or not ok_gee):
                     local_grid, local_stat = load_local_riau_static("data")
                     if local_grid is not None:
                         grid_df, stat_df = local_grid, local_stat
@@ -1262,7 +1653,7 @@ with tab_peta:
                         try:
                             grid_df, stat_df = fetch_grid_and_static_gee(wilayah)
                             st.toast(
-                                f"Grid daratan & proporsi tutupan lahan {wilayah} ditarik via reduceRegions ({len(grid_df)} sel)."
+                                f"Grid daratan & proporsi tutupan lahan {wilayah} ditarik via reduceRegions ({len(grid_df):,} sel)."
                             )
                         except Exception as e:
                             st.error(f"Gagal menarik grid poligon {wilayah} dari GEE: {e}")
@@ -1276,26 +1667,49 @@ with tab_peta:
                         )
                         st.stop()
 
+                obs_ideal = target_week - timedelta(days=1)
                 if use_gee and ok_gee:
                     try:
                         cuaca_df, chirps_eff_date = fetch_chirps_gee(
-                            grid_df, target_week, f"v2_{wilayah}_{target_week}"
+                            grid_df, target_week, f"v3_{wilayah}_{target_week}_{len(grid_df)}"
                         )
-                        obs_ideal = target_week - timedelta(days=1)
                         if chirps_eff_date < obs_ideal:
                             st.info(
                                 f"ℹ️ Latensi CHIRPS terdeteksi: data harian CHIRPS GEE terbaru tersedia s.d. "
                                 f"**{chirps_eff_date}** (menggeser jendela 1w–13w dari {obs_ideal} agar curah hujan tidak 0 mm palsu)."
                             )
                         else:
-                            st.toast(f"Curah hujan CHIRPS GEE berhasil ditarik s.d. {chirps_eff_date} ({len(cuaca_df)} sel).")
+                            st.toast(f"Curah hujan CHIRPS GEE ditarik s.d. {chirps_eff_date} ({len(cuaca_df):,} sel).")
                     except Exception as e:
                         st.warning(f"CHIRPS GEE gagal ditarik, memakai baseline cuaca netral: {e}")
+
+                if use_v11_weather_gee and ok_gee:
+                    try:
+                        era5_df, era5_eff_date = fetch_era5_fire_weather_gee(
+                            grid_df, target_week, f"v3_era5_{wilayah}_{target_week}_{len(grid_df)}"
+                        )
+                        if era5_eff_date < obs_ideal:
+                            st.info(
+                                f"ℹ️ Latensi ERA5-Land terdeteksi: data harian ERA5-Land GEE terbaru tersedia s.d. "
+                                f"**{era5_eff_date}** (jendela VPD/Tmax/SoilMoist digeser kausal dari {obs_ideal})."
+                            )
+                        else:
+                            st.toast(f"ERA5-Land (VPD/Tmax/Wind/SoilMoist) ditarik s.d. {era5_eff_date}.")
+                    except Exception as e:
+                        st.warning(f"ERA5-Land GEE gagal ditarik, memakai baseline netral: {e}")
+
+                    try:
+                        ndmi_df, ndmi_eff_date = fetch_modis_ndmi_gee(
+                            grid_df, target_week, f"v3_ndmi_{wilayah}_{target_week}_{len(grid_df)}"
+                        )
+                        st.toast(f"MODIS NDMI bebas awan ditarik s.d. {ndmi_eff_date}.")
+                    except Exception as e:
+                        st.warning(f"MODIS NDMI GEE gagal ditarik, memakai baseline netral: {e}")
 
                 if use_hist_gee and ok_gee:
                     try:
                         hist_df = fetch_history_hotspots_gee(
-                            grid_df, target_week, f"v2_hist_{wilayah}_{target_week}"
+                            grid_df, target_week, f"v3_hist_{wilayah}_{target_week}_{len(grid_df)}"
                         )
                         st.toast("Fitur histori hotspot (agregasi poligon 1 km) berhasil ditarik dari GEE.")
                     except Exception as e:
@@ -1322,15 +1736,22 @@ with tab_peta:
                 df_feat = bangun_fitur_bersih(
                     grid_df, stat_df, target_week, meta["features"],
                     cuaca_df=cuaca_df, firms_df=firms_df, hist_df=hist_df,
+                    era5_df=era5_df, ndmi_df=ndmi_df,
                 )
                 X = df_feat[meta["features"]].to_numpy(dtype=np.float32)
-                prob = model.predict_proba(X)[:, 1]
+                prob_raw = model.predict_proba(X)[:, 1]
+                if has_calibrator and use_calibration:
+                    prob = apply_calibrator(prob_raw, cal_dict)
+                else:
+                    prob = prob_raw.astype(np.float32)
 
                 hasil = df_feat[[
                     "sel_id", "i_lat", "i_lon", "lat", "lon", "cnt_lag0", "cnt_sum26",
                     "weeks_since", "hist_rate_ewma", "rain_lag0", "rain_4w", "dry_4w",
+                    "vpd_lag0", "tmax_lag0", "soil_moist_lag0", "ndmi_lag0",
                     "peat_ml", "wc_water", "wc_built"
                 ]].copy()
+                hasil["prob_raw"] = prob_raw.astype(np.float32)
                 hasil["prob_risiko"] = prob
 
                 has_gt = False
@@ -1350,7 +1771,7 @@ with tab_peta:
                     if ok_gee and (target_week + timedelta(days=6) < date.today()):
                         try:
                             gt_df = fetch_ground_truth_week_gee(
-                                grid_df, target_week, f"v2_gt_{wilayah}_{target_week}"
+                                grid_df, target_week, f"v3_gt_{wilayah}_{target_week}_{len(grid_df)}"
                             )
                             hasil = hasil.merge(gt_df, on="sel_id", how="left").fillna({"gt_cnt": 0.0})
                             has_gt = True
@@ -1544,7 +1965,9 @@ with tab_peta:
                     f"Probabilitas: <b>{r.prob_risiko*100:.2f}%</b><br>"
                     f"Koordinat: ({r.lat:.3f}, {r.lon:.3f})<br>"
                     f"Hotspot Lag0: {int(r.cnt_lag0)} | Sum26w: {int(r.cnt_sum26)}<br>"
-                    f"EWMA Hist: {r.hist_rate_ewma:.3f} | Hujan 1w: {r.rain_lag0:.1f} mm"
+                    f"EWMA Hist: {r.hist_rate_ewma:.3f} | Hujan 1w: {r.rain_lag0:.1f} mm<br>"
+                    f"VPD: {getattr(r, 'vpd_lag0', 0.0):.2f} kPa | Tmax: {getattr(r, 'tmax_lag0', 0.0):.1f} °C<br>"
+                    f"SoilMoist: {getattr(r, 'soil_moist_lag0', 0.0):.3f} | NDMI: {getattr(r, 'ndmi_lag0', 0.0):.3f}"
                     f"{gt_info}",
                     max_width=280,
                 ),
@@ -1676,8 +2099,9 @@ with tab_peta:
             cols_show = [
                 "zona_siaga", "peringkat", "sel_id", "lat", "lon", "prob_risiko", "tier_risiko",
                 "cnt_lag0", "cnt_sum26", "weeks_since", "hist_rate_ewma",
-                "rain_lag0", "dry_4w", "peat_ml"
+                "rain_lag0", "dry_4w", "vpd_lag0", "tmax_lag0", "soil_moist_lag0", "ndmi_lag0", "peat_ml"
             ]
+            cols_show = [c for c in cols_show if c in export_df.columns]
             if has_gt:
                 cols_show.insert(7, "gt_cnt")
             st.dataframe(
@@ -1690,18 +2114,85 @@ with tab_peta:
 
 with tab_info:
     if meta is not None:
-        st.subheader("Ringkasan Model Champion `v10.6` (Location-Agnostic)")
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Jumlah Fitur", meta["n_features"])
-        c2.metric("ROC-AUC (Temporal 2020–2025)", f"{meta['temporal_validation_2020_2025']['ROC_AUC']:.4f}")
-        c3.metric("ROC-AUC (Spasial Wilayah Baru)", f"{meta['spatial_cv_unseen_quadrants']['ROC_AUC']:.4f}")
+        ver_str = meta.get("version", "10.6")
+        st.subheader(f"Ringkasan Model Aktif `{meta.get('model_name', 'FIRLENS')}` (v{ver_str})")
 
-        if "feat_imp" in extras:
-            st.markdown("#### Top-15 Feature Importance (Gain)")
-            st.bar_chart(extras["feat_imp"].head(15).set_index("fitur")["gain"])
+        if is_v11_model:
+            val_v11 = (
+                meta.get("temporal_validation_v11_1_calibrated")
+                or meta.get("temporal_validation_v11_calibrated")
+                or {}
+            )
+            lopo_mean = meta.get("lopo_spatial_cv_mean") or {}
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric(
+                "Jumlah Fitur",
+                f"{meta.get('n_features', 67)} fitur",
+                delta=f"55 dasar + {len(meta.get('new_v11_features', []))} baru v11",
+            )
+            c2.metric(
+                "Test 2025 ROC-AUC",
+                f"{val_v11.get('ROC_AUC', 0.0):.5f}" if val_v11 else "-",
+                delta=f"PR-AUC: {val_v11.get('PR_AUC', 0.0):.5f}" if val_v11 else None,
+            )
+            c3.metric(
+                "Kalibrasi Probabilitas",
+                f"{cal_dict.get('method', 'raw').title()}" if cal_dict else "Raw",
+                delta=f"ECE: {val_v11.get('ECE', 0.0):.6f}" if val_v11 else None,
+            )
+            c4.metric(
+                "Operasional Top-50 (2025)",
+                f"Lift {val_v11.get('Lift@50', 0.0):.2f}x" if val_v11 else "-",
+                delta=f"Recall 3x3: {val_v11.get('Recall_3x3@50', 0.0):.1f}%" if val_v11 else None,
+            )
 
-        if "val_spat" in extras:
-            st.markdown("#### Hasil Validasi Spasial (4-Fold Spatial Block CV)")
-            st.dataframe(extras["val_spat"], use_container_width=True, hide_index=True)
+            provs_tr = meta.get("trained_provinces", [])
+            mono_c = meta.get("monotone_constraints", {})
+            st.caption(
+                f"🗺️ **Provinsi Latih ({len(provs_tr)}):** {', '.join(provs_tr)} | "
+                f"🔒 **Monotone Constraints ({len(mono_c)} fitur):** `{mono_c}`"
+            )
+
+            if "feat_imp" in extras:
+                st.markdown("#### Top-20 Feature Importance (Gain)")
+                st.bar_chart(extras["feat_imp"].head(20).set_index("fitur")["gain"])
+                if "kelompok" in extras["feat_imp"].columns:
+                    with st.expander("🔍 Detail Kontribusi 12 Fitur Baru v11 (ERA5-Land & MODIS NDMI)", expanded=False):
+                        st.dataframe(
+                            extras["feat_imp"][extras["feat_imp"]["kelompok"] == "v11_baru"],
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+            if "val_temp" in extras:
+                st.markdown("#### Evaluasi Temporal Test 2025 (Lintas 5 Provinsi)")
+                st.dataframe(extras["val_temp"], use_container_width=True, hide_index=True)
+
+            if "sim_fa" in extras:
+                st.markdown("#### Simulasi Operasional False Alarm di Test 2025 (Probabilitas Terkalibrasi)")
+                st.dataframe(extras["sim_fa"], use_container_width=True, hide_index=True)
+
+            if "val_lopo" in extras and len(extras["val_lopo"]) > 0:
+                st.markdown("#### Validasi Spasial Lintas Pulau (5-Fold Leave-One-Province-Out CV)")
+                st.dataframe(extras["val_lopo"], use_container_width=True, hide_index=True)
+
+            if "ablation" in extras:
+                with st.expander("🧪 Tabel Ablasi v10.6 vs v11.1", expanded=False):
+                    st.dataframe(extras["ablation"], use_container_width=True, hide_index=True)
+        else:
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Jumlah Fitur", meta["n_features"])
+            if "temporal_validation_2020_2025" in meta:
+                c2.metric("ROC-AUC (Temporal 2020–2025)", f"{meta['temporal_validation_2020_2025']['ROC_AUC']:.4f}")
+            if "spatial_cv_unseen_quadrants" in meta:
+                c3.metric("ROC-AUC (Spasial Wilayah Baru)", f"{meta['spatial_cv_unseen_quadrants']['ROC_AUC']:.4f}")
+
+            if "feat_imp" in extras:
+                st.markdown("#### Top-15 Feature Importance (Gain)")
+                st.bar_chart(extras["feat_imp"].head(15).set_index("fitur")["gain"])
+
+            if "val_spat" in extras:
+                st.markdown("#### Hasil Validasi Spasial (4-Fold Spatial Block CV)")
+                st.dataframe(extras["val_spat"], use_container_width=True, hide_index=True)
     else:
         st.info("Muat artefak model untuk melihat informasi validasi.")
