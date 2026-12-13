@@ -763,8 +763,8 @@ def terapkan_filter_peringatan(
     use_guardrail: bool,
     max_rain_1w: float,
     max_nonveg_pct: float,
-    adapt_mult_sump: float = 3.0,
-    adapt_ratio_pmax: float = 0.30,
+    adapt_mult_sump: float = 2.0,
+    adapt_ratio_pmax: float = 0.42,
     adapt_floor_pct: float = 1.5,
 ):
     """
@@ -854,10 +854,10 @@ def terapkan_filter_peringatan(
         ref_peak = max(p_max_cand, 1e-6)
         rel_ratio = alert_df["prob_risiko"] / ref_peak
         alert_df["tier_risiko"] = np.where(
-            rel_ratio >= 0.70, "Kritis (≥70% Puncak)",
-            np.where(rel_ratio >= 0.45, "Tinggi (45%–70% Puncak)", "Waspada (<45% Puncak)"),
+            rel_ratio >= 0.75, "Kritis (≥75% Puncak)",
+            np.where(rel_ratio >= 0.55, "Tinggi (55%–75% Puncak)", "Waspada (<55% Puncak)"),
         )
-        alert_df["_tier_lvl"] = np.where(rel_ratio >= 0.70, 3, np.where(rel_ratio >= 0.45, 2, 1))
+        alert_df["_tier_lvl"] = np.where(rel_ratio >= 0.75, 3, np.where(rel_ratio >= 0.55, 2, 1))
     elif alert_mode != "Top-K Tetap (Mode Lama)":
         alert_df["tier_risiko"] = np.where(
             alert_df["prob_risiko"] >= 0.12, "Kritis (≥12%)",
@@ -1109,34 +1109,54 @@ with st.sidebar:
     alert_mode = st.selectbox(
         "Mode Penentuan Alarm",
         [
-            "Adaptif — Ekspektasi Kejadian (k × ∑p)",
             "Adaptif — Rasio Puncak (α × p_max)",
+            "Adaptif — Ekspektasi Kejadian (k × ∑p)",
             "Hybrid (Ambang Probabilitas + Batas Maks K)",
             "Ambang Probabilitas Murni",
             "Top-K Tetap (Mode Lama)",
         ],
         index=0,
         help=(
-            "Mode Adaptif otomatis menyesuaikan jumlah/ambang alarm dengan skala probabilitas "
-            "provinsi & musim pada minggu tersebut, sehingga tidak sampai 0 alarm pada minggu rawan "
-            "tetapi tetap hemat false alarm pada minggu sepi."
+            "Default menggunakan Rasio Puncak (42% × p_max) untuk memangkas false alarm sambil "
+            "menyesuaikan skala probabilitas tiap provinsi & musim secara otomatis."
         ),
     )
 
-    min_prob_pct = 3.0
-    adapt_mult_sump = 3.0
-    adapt_ratio_pmax = 0.30
+    min_prob_pct = 5.0
+    adapt_mult_sump = 2.0
+    adapt_ratio_pmax = 0.42
     adapt_floor_pct = 1.5
 
-    if alert_mode == "Adaptif — Ekspektasi Kejadian (k × ∑p)":
+    if alert_mode == "Adaptif — Rasio Puncak (α × p_max)":
+        adapt_ratio_pmax = float(
+            st.slider(
+                "Rasio terhadap Probabilitas Puncak (% × p_max)",
+                min_value=15,
+                max_value=75,
+                value=42,
+                step=1,
+                help="Default 42% × p_max (sweet spot F1/Lift) → di Riau (p_max 13.9%) ambang jadi ~5.8%; di Kalteng (p_max 35%) jadi ~14.7%.",
+            )
+        ) / 100.0
+        adapt_floor_pct = float(
+            st.slider(
+                "Lantai Probabilitas Minimum (%)",
+                min_value=0.5,
+                max_value=10.0,
+                value=1.5,
+                step=0.5,
+                help="Sel di bawah lantai ini tidak akan dijadikan alarm meski lolos rasio puncak.",
+            )
+        )
+    elif alert_mode == "Adaptif — Ekspektasi Kejadian (k × ∑p)":
         adapt_mult_sump = float(
             st.slider(
                 "Pengali Ekspektasi Kejadian (k × ∑p)",
                 min_value=1.0,
                 max_value=6.0,
-                value=3.0,
+                value=2.0,
                 step=0.5,
-                help="Contoh: jika ∑p = 14 sel dan k = 3.0×, sistem menandai ~42 sel teratas (bukan 100).",
+                help="Contoh: jika ∑p = 18 sel dan k = 2.0×, sistem menandai ~36 sel teratas (lebih hemat false alarm).",
             )
         )
         adapt_floor_pct = float(
@@ -1149,33 +1169,13 @@ with st.sidebar:
                 help="Sel di bawah lantai ini tidak akan dijadikan alarm meski kuota adaptif masih tersisa.",
             )
         )
-    elif alert_mode == "Adaptif — Rasio Puncak (α × p_max)":
-        adapt_ratio_pmax = float(
-            st.slider(
-                "Rasio terhadap Probabilitas Puncak (% × p_max)",
-                min_value=15,
-                max_value=75,
-                value=30,
-                step=5,
-                help="Contoh: 30% × p_max → di Riau (p_max 11.5%) ambang jadi 3.45%; di Kalteng (p_max 35%) jadi 10.5%.",
-            )
-        ) / 100.0
-        adapt_floor_pct = float(
-            st.slider(
-                "Lantai Probabilitas Minimum (%)",
-                min_value=0.5,
-                max_value=10.0,
-                value=1.5,
-                step=0.5,
-            )
-        )
     elif alert_mode in ("Hybrid (Ambang Probabilitas + Batas Maks K)", "Ambang Probabilitas Murni"):
         min_prob_pct = float(
             st.slider(
                 "Ambang Probabilitas Minimum (%)",
                 min_value=0.5,
                 max_value=35.0,
-                value=3.0,
+                value=5.0,
                 step=0.5,
                 format="%.1f%%",
                 help="Presisi 0.5% karena probabilitas model v10.6 sering terkonsentrasi di rentang 2%–15%.",
@@ -1519,21 +1519,26 @@ with tab_peta:
         ).add_to(m)
         folium.TileLayer("OpenStreetMap", name="OpenStreetMap").add_to(m)
 
-        # Layer Prediksi yang Lolos Filter
+        # Layer Prediksi yang Lolos Filter (warna pekat + outline gelap agar kontras di OSM & Satelit)
         fg_pred = folium.FeatureGroup(name=f"Alarm Aktif ({n_alarm} sel / {n_zona} zona)").add_to(m)
         for r in alert_df.itertuples():
             lvl = int(getattr(r, "_tier_lvl", 1))
-            warna = "#d7191c" if lvl == 3 else ("#fdae61" if lvl == 2 else "#ffffbf")
-            rad = 6.5 if lvl == 3 else (5.5 if lvl == 2 else 4.5)
+            if lvl == 3:
+                fill_hex, stroke_hex, rad, w_stroke = "#d90429", "#4a0404", 7.5, 2.0
+            elif lvl == 2:
+                fill_hex, stroke_hex, rad, w_stroke = "#f97316", "#7c2d12", 6.5, 1.8
+            else:
+                fill_hex, stroke_hex, rad, w_stroke = "#eab308", "#713f12", 5.8, 1.8
 
             gt_info = f"<br><b>Aktual Minggu Target:</b> {int(r.gt_cnt)} deteksi" if has_gt else ""
             folium.CircleMarker(
                 location=[r.lat, r.lon],
                 radius=rad,
-                color=warna,
+                color=stroke_hex,
+                weight=w_stroke,
                 fill=True,
-                fill_color=warna,
-                fill_opacity=0.85,
+                fill_color=fill_hex,
+                fill_opacity=0.92,
                 popup=folium.Popup(
                     f"<b>{r.zona_siaga} | Rank #{r.peringkat} — {r.tier_risiko}</b><br>"
                     f"Probabilitas: <b>{r.prob_risiko*100:.2f}%</b><br>"
@@ -1545,9 +1550,9 @@ with tab_peta:
                 ),
             ).add_to(fg_pred)
 
-        # Layer Ground Truth Aktual
+        # Layer Ground Truth Aktual (outline tegas agar tidak tenggelam di basemap terang/hijau)
         if has_gt:
-            fg_gt = folium.FeatureGroup(name="Ground Truth Hotspot Aktual (Biru/Cyan)").add_to(m)
+            fg_gt = folium.FeatureGroup(name="Ground Truth Hotspot Aktual (Cyan=HIT, Biru=MISS)").add_to(m)
             gt_cells = hasil[hasil["gt_cnt"] > 0]
             alert_sel_ids = set(alert_df["sel_id"].to_numpy()) if n_alarm > 0 else set()
             top_nb_set_map = {
@@ -1560,14 +1565,16 @@ with tab_peta:
             for r in gt_cells.itertuples():
                 is_exact = int(r.sel_id) in alert_sel_ids
                 is_near = (r.i_lat, r.i_lon) in top_nb_set_map
+                is_hit = is_exact or is_near
                 status_txt = "✅ HIT (Exact)" if is_exact else ("🟡 HIT (Tetangga 3x3)" if is_near else "❌ MISS")
                 folium.CircleMarker(
                     location=[r.lat, r.lon],
                     radius=4.5,
-                    color="#00e5ff" if (is_exact or is_near) else "#3b82f6",
+                    color="#0f172a" if is_hit else "#ffffff",
+                    weight=1.6,
                     fill=True,
-                    fill_color="#00e5ff" if (is_exact or is_near) else "#3b82f6",
-                    fill_opacity=0.9,
+                    fill_color="#00e5ff" if is_hit else "#2563eb",
+                    fill_opacity=0.95,
                     popup=folium.Popup(
                         f"<b>{status_txt} — Rank #{r.peringkat}</b><br>"
                         f"Deteksi Aktual: {int(r.gt_cnt)}<br>"
@@ -1581,18 +1588,18 @@ with tab_peta:
         st_folium(m, width=None, height=540, returned_objects=[])
         if alert_mode.startswith("Adaptif"):
             st.caption(
-                "Legenda (Adaptif Relatif): 🔴 **Merah** = Kritis (≥70% puncak) | 🟠 **Oranye** = Tinggi (45%–70% puncak) | "
-                "🟡 **Kuning** = Waspada (<45% puncak) | 🔵 **Biru/Cyan** = Ground Truth Hotspot Aktual."
+                "Legenda (Adaptif Relatif): 🔴 **Merah** = Kritis (≥75% puncak) | 🟠 **Oranye** = Tinggi (55%–75% puncak) | "
+                "🟡 **Amber** = Waspada (<55% puncak) | 🩵 **Cyan (outline gelap)** = GT HIT | 🔵 **Biru (outline putih)** = GT MISS."
             )
         elif alert_mode != "Top-K Tetap (Mode Lama)":
             st.caption(
                 "Legenda: 🔴 **Merah** = Kritis (≥12%) | 🟠 **Oranye** = Tinggi (6%–12%) | "
-                "🟡 **Kuning** = Waspada/Siaga (<6%) | 🔵 **Biru/Cyan** = Ground Truth Hotspot Aktual."
+                "🟡 **Amber** = Waspada/Siaga (<6%) | 🩵 **Cyan (outline gelap)** = GT HIT | 🔵 **Biru (outline putih)** = GT MISS."
             )
         else:
             st.caption(
                 "Legenda: 🔴 **Merah** = Peringkat #1–50 (Kritis) | 🟠 **Oranye** = Peringkat #51–100 (Tinggi) | "
-                "🟡 **Kuning** = Peringkat >100 | 🔵 **Biru/Cyan** = Ground Truth Hotspot Aktual."
+                "🟡 **Amber** = Peringkat >100 | 🩵 **Cyan (outline gelap)** = GT HIT | 🔵 **Biru (outline putih)** = GT MISS."
             )
 
         # Kurva & Tabel Simulasi Trade-off Ambang Probabilitas (Presisi 0.5%)
