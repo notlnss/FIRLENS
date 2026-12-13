@@ -2293,4 +2293,52 @@ with tab_info:
             )
 
             provs_tr = meta.get("trained_provinces", [])
-            mono_c = 
+            mono_c = meta.get("monotone_constraints", {})
+            st.caption(
+                f"🗺️ **Provinsi Latih ({len(provs_tr)}):** {', '.join(provs_tr)} | "
+                f"🔒 **Monotone Constraints ({len(mono_c)} fitur):** `{mono_c}`"
+            )
+
+            if "feat_imp" in extras:
+                st.markdown("#### Top-20 Feature Importance (Gain)")
+                st.bar_chart(extras["feat_imp"].head(20).set_index("fitur")["gain"])
+                if "kelompok" in extras["feat_imp"].columns:
+                    with st.expander("🔍 Detail Kontribusi 12 Fitur Baru v11 (ERA5-Land & MODIS NDMI)", expanded=False):
+                        st.dataframe(
+                            extras["feat_imp"][extras["feat_imp"]["kelompok"] == "v11_baru"],
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+            if "val_temp" in extras:
+                st.markdown("#### Evaluasi Temporal Test 2025 (Lintas 5 Provinsi)")
+                st.dataframe(extras["val_temp"], use_container_width=True, hide_index=True)
+
+            if "sim_fa" in extras:
+                st.markdown("#### Simulasi Operasional False Alarm di Test 2025 (Probabilitas Terkalibrasi)")
+                st.dataframe(extras["sim_fa"], use_container_width=True, hide_index=True)
+
+            if "val_lopo" in extras and len(extras["val_lopo"]) > 0:
+                st.markdown("#### Validasi Spasial Lintas Pulau (5-Fold Leave-One-Province-Out CV)")
+                st.dataframe(extras["val_lopo"], use_container_width=True, hide_index=True)
+
+            if "ablation" in extras:
+                with st.expander("🧪 Tabel Ablasi v10.6 vs v11.1", expanded=False):
+                    st.dataframe(extras["ablation"], use_container_width=True, hide_index=True)
+        else:
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Jumlah Fitur", meta["n_features"])
+            if "temporal_validation_2020_2025" in meta:
+                c2.metric("ROC-AUC (Temporal 2020–2025)", f"{meta['temporal_validation_2020_2025']['ROC_AUC']:.4f}")
+            if "spatial_cv_unseen_quadrants" in meta:
+                c3.metric("ROC-AUC (Spasial Wilayah Baru)", f"{meta['spatial_cv_unseen_quadrants']['ROC_AUC']:.4f}")
+
+            if "feat_imp" in extras:
+                st.markdown("#### Top-15 Feature Importance (Gain)")
+                st.bar_chart(extras["feat_imp"].head(15).set_index("fitur")["gain"])
+
+            if "val_spat" in extras:
+                st.markdown("#### Hasil Validasi Spasial (4-Fold Spatial Block CV)")
+                st.dataframe(extras["val_spat"], use_container_width=True, hide_index=True)
+    else:
+        st.info("Muat artefak model untuk melihat informasi validasi.")
