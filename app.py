@@ -38,8 +38,8 @@ except ImportError:
 # KONFIGURASI HALAMAN
 # ==============================================================================
 st.set_page_config(
-    page_title="TerraFlare — Karhutla Heatmap & Early Warning (v13.1)",
-    page_icon="🔥",
+    page_title="TerraFlare — Karhutla Heatmap & Early Warning",
+    page_icon=".🌳",
     layout="wide",
     initial_sidebar_state="expanded",
 )
