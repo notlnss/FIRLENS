@@ -313,30 +313,58 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     cand_coords = [(float(lat), float(lon)) for lat in cand_lats for lon in cand_lons]
 
     land_mask_img = ee.Image(0).byte().paint(region_fc, 1).selfMask().rename("in_land")
+
+    # Tarik peta Kabupaten/Kota (FAO GAUL Level 2) di stack yang sama (0 tambahan loop request)
+    code_to_kab = {}
+    try:
+        adm2_fc = (
+            ee.FeatureCollection("FAO/GAUL/2015/level2")
+            .filter(ee.Filter.eq("ADM0_NAME", "Indonesia"))
+            .filter(ee.Filter.eq("ADM1_NAME", gaul_name))
+        )
+        adm2_codes = adm2_fc.aggregate_array("ADM2_CODE").getInfo()
+        adm2_names = adm2_fc.aggregate_array("ADM2_NAME").getInfo()
+        code_to_kab = {
+            int(c): str(n)
+            for c, n in zip(adm2_codes, adm2_names)
+            if c is not None and n is not None
+        }
+        kab_img = ee.Image(0).toInt32().paint(adm2_fc, "ADM2_CODE").rename("adm2_code")
+        mask_stack_img = land_mask_img.addBands(kab_img)
+    except Exception:
+        mask_stack_img = land_mask_img
+
     valid_cids = set()
+    cid_to_kab_code = {}
     mask_batch = 2000
     for start in range(0, len(cand_coords), mask_batch):
         batch_feats = [
             ee.Feature(ee.Geometry.Point([lon, lat]), {"cid": start + offset})
             for offset, (lat, lon) in enumerate(cand_coords[start:start + mask_batch])
         ]
-        res = land_mask_img.sampleRegions(
+        res = mask_stack_img.sampleRegions(
             collection=ee.FeatureCollection(batch_feats),
             scale=1000,
             tileScale=4,
             geometries=False,
         ).getInfo()
         for f in res.get("features", []):
-            cid = f.get("properties", {}).get("cid")
+            props = f.get("properties", {})
+            cid = props.get("cid")
             if cid is not None:
-                valid_cids.add(int(cid))
+                cid_i = int(cid)
+                valid_cids.add(cid_i)
+                kcode = props.get("adm2_code")
+                if kcode is not None and int(kcode) > 0:
+                    cid_to_kab_code[cid_i] = int(kcode)
 
     half = step_deg / 2.0
     base_pts = []
     ee_polys = []
     for idx, cid in enumerate(sorted(valid_cids)):
         lat, lon = cand_coords[cid]
-        base_pts.append((idx, lat, lon))
+        kab_nm = code_to_kab.get(cid_to_kab_code.get(cid, 0), "")
+        base_pts.append((idx, lat, lon, kab_nm))
         ee_polys.append(
             ee.Feature(
                 ee.Geometry.Rectangle([lon - half, lat - half, lon + half, lat + half]),
@@ -410,7 +438,7 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
                 elev_by_id[int(fp["sel_id"])] = fp
 
     rows = []
-    for idx, lat, lon in base_pts:
+    for idx, lat, lon, kab_nm in base_pts:
         p = frac_by_id.get(idx, {})
         ep = elev_by_id.get(idx, {})
 
@@ -432,6 +460,7 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
             "sel_id": idx,
             "lat": lat,
             "lon": lon,
+            "kabupaten": kab_nm,
             "wc_tree": wc_t,
             "wc_shrub": wc_s,
             "wc_grass": float(p.get("wc_grass") or 0.0),
@@ -455,8 +484,19 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     df["i_lat"] = np.rint((df["lat"] - lat_min) / step_deg).astype(int)
     df["i_lon"] = np.rint((df["lon"] - lon_min) / step_deg).astype(int)
 
-    grid_cols = ["sel_id", "i_lat", "i_lon", "lat", "lon"]
-    stat_cols = [c for c in df.columns if c not in ["i_lat", "i_lon", "lat", "lon"]]
+    # Lengkapi sel perbatasan tanpa nama kabupaten dengan tetangga terdekat
+    if "kabupaten" in df.columns:
+        valid_k = df["kabupaten"].astype(str).str.len() > 0
+        if valid_k.any() and (~valid_k).any():
+            tree_k = cKDTree(df.loc[valid_k, ["lat", "lon"]].to_numpy())
+            _, nn_idx = tree_k.query(df.loc[~valid_k, ["lat", "lon"]].to_numpy(), k=1)
+            df.loc[~valid_k, "kabupaten"] = df.loc[valid_k, "kabupaten"].to_numpy()[nn_idx]
+        df["kabupaten"] = df["kabupaten"].replace("", "Lainnya").fillna("Lainnya")
+    else:
+        df["kabupaten"] = "Lainnya"
+
+    grid_cols = ["sel_id", "i_lat", "i_lon", "lat", "lon", "kabupaten"]
+    stat_cols = [c for c in df.columns if c not in ["i_lat", "i_lon", "lat", "lon", "kabupaten"]]
     return df[grid_cols].copy(), df[stat_cols].copy()
 
 
@@ -1093,7 +1133,13 @@ def bangun_fitur_bersih(
     ndmi_df: pd.DataFrame = None,
 ):
     """Merakit hingga 77 fitur v12b (55 dasar + 12 v11 + 7 burn-out v12a + 3 upwind v12b) secara kausal."""
-    df = grid_df.merge(stat_df, on="sel_id", how="left").fillna(0.0)
+    df = grid_df.merge(stat_df, on="sel_id", how="left")
+    if "kabupaten" not in df.columns:
+        df["kabupaten"] = "Lainnya"
+    else:
+        df["kabupaten"] = df["kabupaten"].fillna("Lainnya").astype(str)
+    num_cols_init = [c for c in df.columns if c != "kabupaten"]
+    df[num_cols_init] = df[num_cols_init].fillna(0.0)
     n_cells = len(df)
     W1_sum, W1_mean = buat_matriks_tetangga(grid_df, radius=1, exclude_inner=0)
     W2_sum, W2_mean = buat_matriks_tetangga(grid_df, radius=2, exclude_inner=1)
@@ -1484,8 +1530,14 @@ def kelompokkan_zona_siaga(alert_df: pd.DataFrame):
         for i in idxs:
             zona_labels[i] = z_name
         sub = alert_df.iloc[idxs]
+        kab_dom = (
+            str(sub["kabupaten"].mode().iloc[0])
+            if ("kabupaten" in sub.columns and len(sub["kabupaten"].dropna()) > 0)
+            else "Lainnya"
+        )
         zona_rows.append({
             "zona_siaga": z_name,
+            "kabupaten": kab_dom,
             "jumlah_sel": len(idxs),
             "prob_maks": float(sub["prob_risiko"].max()),
             "lat_pusat": float(sub["lat"].mean()),
@@ -1497,6 +1549,96 @@ def kelompokkan_zona_siaga(alert_df: pd.DataFrame):
     out = alert_df.copy()
     out["zona_siaga"] = zona_labels
     return out, pd.DataFrame(zona_rows)
+
+
+def saring_zona_puncak(alert_df: pd.DataFrame, zona_df: pd.DataFrame, min_peak_pct: float):
+    """Menyaring klaster Zona Siaga lemah yang skor puncaknya di bawah `min_peak_pct`."""
+    if len(alert_df) == 0 or len(zona_df) == 0 or min_peak_pct <= 0.0:
+        return alert_df, zona_df, 0
+    th = float(min_peak_pct) / 100.0
+    keep_zonas = set(zona_df.loc[zona_df["prob_maks"] >= th, "zona_siaga"].tolist())
+    dropped_z = len(zona_df) - len(keep_zonas)
+    if dropped_z == 0:
+        return alert_df, zona_df, 0
+    new_alert = alert_df.loc[alert_df["zona_siaga"].isin(keep_zonas)].reset_index(drop=True)
+    new_zona = zona_df.loc[zona_df["zona_siaga"].isin(keep_zonas)].reset_index(drop=True)
+    return new_alert, new_zona, dropped_z
+
+
+def evaluasi_level_kabupaten(hasil_df: pd.DataFrame, alert_df: pd.DataFrame, has_gt: bool):
+    """
+    Mengevaluasi peringatan dini pada unit administratif Kabupaten/Kota (FAO GAUL Level 2).
+    Sebuah Kabupaten/Kota dinyatakan 'Siaga' jika memiliki >= 1 sel alarm aktif.
+    """
+    if "kabupaten" not in hasil_df.columns:
+        return pd.DataFrame(), {}
+    valid_kabs = hasil_df["kabupaten"].astype(str)
+    if valid_kabs.nunique() <= 1 and valid_kabs.iloc[0] in ("Lainnya", "Tidak diketahui", ""):
+        return pd.DataFrame(), {}
+
+    al_counts = alert_df.groupby("kabupaten").size().to_dict() if len(alert_df) > 0 else {}
+    al_zonas = alert_df.groupby("kabupaten")["zona_siaga"].nunique().to_dict() if (len(alert_df) > 0 and "zona_siaga" in alert_df.columns) else {}
+
+    rows = []
+    for kab, grp in hasil_df.groupby("kabupaten", sort=True):
+        n_sel = len(grp)
+        n_al = int(al_counts.get(kab, 0))
+        n_z = int(al_zonas.get(kab, 0))
+        p_max = float(grp["prob_risiko"].max()) * 100.0
+        exp_p = float(grp["prob_risiko"].sum())
+        hs_lag0 = int(grp["cnt_lag0"].sum())
+        is_alarm = n_al > 0
+
+        row = {
+            "Kabupaten/Kota": str(kab),
+            "Status": "🚨 SIAGA" if is_alarm else "🟢 AMAN",
+            "Prob Maks (%)": round(p_max, 1),
+            "Sel Alarm": n_al,
+            "Zona Siaga": n_z,
+            "Hotspot Lag0": hs_lag0,
+            "Ekspektasi ∑p": round(exp_p, 1),
+            "Total Sel": n_sel,
+        }
+        if has_gt:
+            gt_cells = int((grp["gt_cnt"] > 0).sum())
+            gt_det = int(grp["gt_cnt"].sum())
+            is_gt = gt_cells > 0
+            if is_alarm and is_gt:
+                st_lbl = "✅ HIT"
+            elif is_alarm and not is_gt:
+                st_lbl = "❌ FALSE ALARM"
+            elif not is_alarm and is_gt:
+                st_lbl = "⚠️ MISS"
+            else:
+                st_lbl = "🟢 AMAN (TN)"
+            row["Status"] = st_lbl
+            row["GT Sel Aktif"] = gt_cells
+            row["GT Deteksi"] = gt_det
+        rows.append(row)
+
+    kab_df = pd.DataFrame(rows).sort_values(["Sel Alarm", "Prob Maks (%)"], ascending=[False, False]).reset_index(drop=True)
+    summary = {
+        "n_kab_total": len(kab_df),
+        "n_kab_alarm": int((kab_df["Sel Alarm"] > 0).sum()),
+        "top_kab": str(kab_df.iloc[0]["Kabupaten/Kota"]) if len(kab_df) > 0 else "-",
+        "top_kab_prob": float(kab_df.iloc[0]["Prob Maks (%)"]) if len(kab_df) > 0 else 0.0,
+    }
+    if has_gt:
+        n_al_k = summary["n_kab_alarm"]
+        n_gt_k = int((kab_df["GT Sel Aktif"] > 0).sum())
+        n_hit_k = int(((kab_df["Sel Alarm"] > 0) & (kab_df["GT Sel Aktif"] > 0)).sum())
+        prec_k = (n_hit_k / float(n_al_k) * 100.0) if n_al_k > 0 else 0.0
+        rec_k = (n_hit_k / float(n_gt_k) * 100.0) if n_gt_k > 0 else 0.0
+        f1_k = (2.0 * prec_k * rec_k / (prec_k + rec_k)) if (prec_k + rec_k) > 0 else 0.0
+        summary.update({
+            "n_kab_gt": n_gt_k,
+            "n_kab_hit": n_hit_k,
+            "prec_kab": round(prec_k, 1),
+            "far_kab": round(100.0 - prec_k, 1) if n_al_k > 0 else 0.0,
+            "rec_kab": round(rec_k, 1),
+            "f1_kab": round(f1_k, 1),
+        })
+    return kab_df, summary
 
 
 def simulasi_ambang_probabilitas(
@@ -1515,6 +1657,8 @@ def simulasi_ambang_probabilitas(
 
     gt_cells_df = hasil_df.loc[gt_aktif_mask, ["i_lat", "i_lon", "gt_cnt"]]
     gt_coord_set = set(zip(gt_cells_df["i_lat"], gt_cells_df["i_lon"]))
+    has_kab_col = ("kabupaten" in hasil_df.columns) and (hasil_df["kabupaten"].nunique() > 1)
+    gt_kab_set = set(hasil_df.loc[gt_aktif_mask, "kabupaten"].astype(str).unique()) if has_kab_col else set()
     baseline_random = (total_sel_terbakar / float(total_cells)) * 100.0
     max_prob_pct = float(cand_df["prob_risiko"].max() * 100.0)
 
@@ -1576,28 +1720,54 @@ def simulasi_ambang_probabilitas(
                 if any((ilat + di, ilon + dj) in gt_coord_set for di in (-1, 0, 1) for dj in (-1, 0, 1))
             )
             prec_3x3 = (alarm_near_gt / float(n_alarm) * 100.0)
+            sub_z, z_df_tmp = kelompokkan_zona_siaga(sub)
+            n_z_tmp = len(z_df_tmp)
+            valid_z_tmp = 0
+            for _, zgrp in sub_z.groupby("zona_siaga"):
+                z_nb = {
+                    (ilat + di, ilon + dj)
+                    for (ilat, ilon) in zip(zgrp["i_lat"], zgrp["i_lon"])
+                    for di in (-1, 0, 1)
+                    for dj in (-1, 0, 1)
+                }
+                if len(z_nb & gt_coord_set) > 0:
+                    valid_z_tmp += 1
+            prec_zona = (valid_z_tmp / float(n_z_tmp) * 100.0) if n_z_tmp > 0 else 0.0
+            if has_kab_col:
+                al_kabs = set(sub["kabupaten"].astype(str).unique())
+                prec_kab = (len(al_kabs & gt_kab_set) / float(len(al_kabs)) * 100.0) if len(al_kabs) > 0 else 0.0
+            else:
+                prec_kab = np.nan
         else:
             hit_nb = 0
             prec_3x3 = 0.0
+            n_z_tmp = 0
+            prec_zona = 0.0
+            prec_kab = 0.0 if has_kab_col else np.nan
 
         rec_nb = (hit_nb / float(total_sel_terbakar) * 100.0)
         f1_exact = (2.0 * prec_pct * rec_exact / (prec_pct + rec_exact)) if (prec_pct + rec_exact) > 0 else 0.0
         f1_3x3 = (2.0 * prec_3x3 * rec_nb / (prec_3x3 + rec_nb)) if (prec_3x3 + rec_nb) > 0 else 0.0
         lift_exact = (prec_pct / baseline_random) if (baseline_random > 0 and n_alarm > 0) else 0.0
 
-        rows.append({
+        row_sim = {
             "Ambang (%)": th_pct,
             "Sel Alarm": n_alarm,
+            "Zona": n_z_tmp,
             "Hit Exact": hit_exact,
             "False Alarm": false_alarm,
-            "FAR (%)": round(far_pct, 1),
             "Precision (%)": round(prec_pct, 1),
+            "Prec 3x3 (%)": round(prec_3x3, 1),
+            "Prec Zona (%)": round(prec_zona, 1),
             "Recall Exact (%)": round(rec_exact, 1),
             "Recall 3x3 (%)": round(rec_nb, 1),
-            "F1 Exact (%)": round(f1_exact, 1),
             "F1 3x3 (%)": round(f1_3x3, 1),
+            "F1 Exact (%)": round(f1_exact, 1),
             "Lift (x)": round(lift_exact, 1),
-        })
+        }
+        if has_kab_col:
+            row_sim["Prec Kab (%)"] = round(prec_kab, 1)
+        rows.append(row_sim)
 
     sim_df = pd.DataFrame(rows)
     if len(sim_df) == 0:
@@ -1924,6 +2094,23 @@ with st.sidebar:
             st.slider("Saring Sel jika Air + Permukiman > (%)", min_value=20, max_value=95, value=60, step=5)
         )
 
+    use_zona_peak_filter = st.checkbox(
+        "Fokus Zona Siaga Puncak (Saring Klaster Lemah)",
+        value=False,
+        help="Mempertahankan hanya Zona Siaga yang punya probabilitas puncak >= ambang inti (menekan false alarm dari klaster kecil/lemah).",
+    )
+    min_zona_peak_pct = 0.0
+    if use_zona_peak_filter:
+        min_zona_peak_pct = float(
+            st.slider(
+                "Min Probabilitas Puncak Zona (%)",
+                min_value=15,
+                max_value=65,
+                value=50 if is_calibrated_3x3 else 25,
+                step=1,
+            )
+        )
+
     st.divider()
     st.subheader("🛰️ Sumber Data & Histori")
     use_gee = st.checkbox("Gunakan GEE (Batas Provinsi, Lahan & CHIRPS)", value=True)
@@ -2083,7 +2270,7 @@ with tab_peta:
                     prob = prob_raw.astype(np.float32)
 
                 hasil = df_feat[[
-                    "sel_id", "i_lat", "i_lon", "lat", "lon", "cnt_lag0", "cnt_sum26",
+                    "sel_id", "i_lat", "i_lon", "lat", "lon", "kabupaten", "cnt_lag0", "cnt_sum26",
                     "weeks_since", "consec_active_weeks", "hist_rate_ewma",
                     "rain_lag0", "rain_4w", "dry_4w",
                     "vpd_lag0", "tmax_lag0", "wind_lag0", "upwind_fire_x_wind",
@@ -2174,8 +2361,12 @@ with tab_peta:
             calibrated_3x3=is_calibrated_3x3,
         )
         alert_df, zona_df = kelompokkan_zona_siaga(alert_df)
+        dropped_weak_zonas = 0
+        if use_zona_peak_filter and min_zona_peak_pct > 0:
+            alert_df, zona_df, dropped_weak_zonas = saring_zona_puncak(alert_df, zona_df, min_zona_peak_pct)
         n_alarm = len(alert_df)
         n_zona = len(zona_df)
+        kab_df, kab_summary = evaluasi_level_kabupaten(hasil, alert_df, has_gt)
         eff_th_pct = gr_stats["eff_th_pct"]
         exp_active_cells = gr_stats["exp_sump"]
 
@@ -2206,6 +2397,11 @@ with tab_peta:
                 f"🛡️ **Guardrail Fisik aktif:** menyaring **{gr_stats['suppressed_total']} sel** kandidat alarm "
                 f"({gr_stats['suppressed_rain']} sel hujan lebat >{max_rain_1w:.0f} mm, "
                 f"{gr_stats['suppressed_nonveg']} sel dominan air/permukiman >{max_nonveg_pct:.0f}%)."
+            )
+        if use_zona_peak_filter and dropped_weak_zonas > 0:
+            st.info(
+                f"🎯 **Filter Zona Puncak aktif (≥{min_zona_peak_pct:.0f}%):** menyaring **{dropped_weak_zonas} Zona Siaga lemah** "
+                f"dan menyisakan **{n_zona} Zona Siaga inti** ({n_alarm} sel)."
             )
 
         # Panel Hit Rate & False Alarm jika GT tersedia
@@ -2301,6 +2497,45 @@ with tab_peta:
                 f"{capture_titik:.1f}%",
                 delta=f"Lift Exact: {lift_act:.1f}x ({hit_titik_nb if neighbor_tol else hit_titik_exact}/{total_titik_gt} deteksi)",
             )
+
+            # Evaluasi Level Kabupaten/Kota & Klaster Zona Siaga
+            prec_zona_act = (valid_zonas / float(n_zona) * 100.0) if n_zona > 0 else 0.0
+            far_zona_act = (100.0 - prec_zona_act) if n_zona > 0 else 0.0
+            if len(zona_df) > 0 and n_alarm > 0:
+                z_status_map = {}
+                for z_nm, grp in alert_df.groupby("zona_siaga"):
+                    z_nb = {
+                        (ilat + di, ilon + dj)
+                        for (ilat, ilon) in zip(grp["i_lat"], grp["i_lon"])
+                        for di in (-1, 0, 1)
+                        for dj in (-1, 0, 1)
+                    }
+                    z_status_map[z_nm] = "✅ VALID (HIT)" if len(z_nb & gt_coord_set) > 0 else "❌ FALSE ALARM"
+                zona_df["status"] = zona_df["zona_siaga"].map(z_status_map).fillna("❌ FALSE ALARM")
+
+            if len(kab_df) > 0:
+                st.markdown("##### 🏛️ Evaluasi Level Kabupaten/Kota & Klaster Zona Siaga")
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric(
+                    "Precision Kabupaten/Kota",
+                    f"{kab_summary.get('prec_kab', 0.0):.1f}%",
+                    delta=f"{kab_summary.get('n_kab_hit', 0)}/{kab_summary.get('n_kab_alarm', 0)} kab valid | FAR: {kab_summary.get('far_kab', 0.0):.1f}%",
+                )
+                m2.metric(
+                    "Recall & F1 Kabupaten/Kota",
+                    f"{kab_summary.get('rec_kab', 0.0):.1f}%",
+                    delta=f"{kab_summary.get('n_kab_hit', 0)}/{kab_summary.get('n_kab_gt', 0)} kab terbakar | F1: {kab_summary.get('f1_kab', 0.0):.1f}%",
+                )
+                m3.metric(
+                    "Precision Zona Siaga (Klaster)",
+                    f"{prec_zona_act:.1f}%",
+                    delta=f"{valid_zonas}/{n_zona} zona valid | FAR: {far_zona_act:.1f}%",
+                )
+                m4.metric(
+                    "Kabupaten Risiko Tertinggi",
+                    kab_summary.get("top_kab", "-"),
+                    delta=f"Prob Maks: {kab_summary.get('top_kab_prob', 0.0):.1f}% ({kab_summary.get('n_kab_total', 0)} kab/kota)",
+                )
         elif gt_source == "Otomatis dari GEE FIRMS (tanggal lampau)" and (t_aktif + timedelta(days=h_aktif - 1) >= date.today()):
             st.info(
                 f"ℹ️ Jendela target **{t_aktif} s.d. {t_aktif + timedelta(days=h_aktif - 1)} ({h_aktif} hari)** belum selesai sepenuhnya, "
@@ -2341,6 +2576,7 @@ with tab_peta:
                 fill_opacity=0.92,
                 popup=folium.Popup(
                     f"<b>{r.zona_siaga} | Rank #{r.peringkat} — {r.tier_risiko}</b><br>"
+                    f"Kabupaten/Kota: <b>{getattr(r, 'kabupaten', '-')}</b><br>"
                     f"Probabilitas: <b>{r.prob_risiko*100:.2f}%</b><br>"
                     f"Koordinat: ({r.lat:.3f}, {r.lon:.3f})<br>"
                     f"Hotspot Lag0: {int(r.cnt_lag0)} | Sum26w: {int(r.cnt_sum26)}<br>"
@@ -2445,8 +2681,9 @@ with tab_peta:
                     )
                 c_chart, c_tbl = st.columns([1.0, 1.45])
                 with c_chart:
-                    st.caption("Kurva Precision vs Recall (%) pada Zona Ambang Efektif")
-                    chart_df = sim_df.set_index("Ambang (%)")[["Precision (%)", "Recall Exact (%)", "Recall 3x3 (%)"]]
+                    st.caption("Kurva Precision (Kabupaten / Zona / 3×3) vs Recall 3×3 (%)")
+                    chart_cols = [c for c in ["Prec Kab (%)", "Prec Zona (%)", "Prec 3x3 (%)", "Recall 3x3 (%)"] if c in sim_df.columns]
+                    chart_df = sim_df.set_index("Ambang (%)")[chart_cols]
                     st.line_chart(chart_df)
                 with c_tbl:
                     cap_note = (
@@ -2477,12 +2714,22 @@ with tab_peta:
             disabled=(n_alarm == 0),
         )
 
-        # Ringkasan Zona Siaga (Klaster) & Daftar Sel
+        # Ringkasan Level Kabupaten/Kota & Zona Siaga (Klaster)
+        if len(kab_df) > 0:
+            with st.expander(
+                f"🏛️ Ringkasan Level Kabupaten/Kota ({kab_summary.get('n_kab_alarm', 0)}/{kab_summary.get('n_kab_total', 0)} Kabupaten Siaga)",
+                expanded=True,
+            ):
+                st.dataframe(kab_df, use_container_width=True, hide_index=True)
+
         if n_zona > 0:
             with st.expander(f"🗺️ Ringkasan {n_zona} Zona Siaga (Klaster Sel Berdekatan)", expanded=False):
-                z_cols = ["zona_siaga", "jumlah_sel", "prob_maks", "lat_pusat", "lon_pusat", "hotspot_lag0"]
+                z_cols = ["zona_siaga", "kabupaten", "jumlah_sel", "prob_maks", "lat_pusat", "lon_pusat", "hotspot_lag0"]
                 if has_gt:
+                    if "status" in zona_df.columns:
+                        z_cols.insert(2, "status")
                     z_cols.append("gt_deteksi")
+                z_cols = [c for c in z_cols if c in zona_df.columns]
                 st.dataframe(zona_df[z_cols], use_container_width=True, hide_index=True)
 
         st.subheader(f"📋 Daftar {n_alarm} Sel Peringatan Aktif ({w_aktif} — {t_aktif})")
@@ -2493,7 +2740,7 @@ with tab_peta:
             )
         else:
             cols_show = [
-                "zona_siaga", "peringkat", "sel_id", "lat", "lon", "prob_risiko", "tier_risiko",
+                "zona_siaga", "kabupaten", "peringkat", "sel_id", "lat", "lon", "prob_risiko", "tier_risiko",
                 "cnt_lag0", "upwind_fire_x_wind", "consec_active_weeks", "cnt_sum26", "weeks_since",
                 "hist_rate_ewma", "rain_lag0", "dry_4w", "vpd_lag0", "tmax_lag0",
                 "soil_moist_lag0", "ndmi_lag0", "peat_ml"
