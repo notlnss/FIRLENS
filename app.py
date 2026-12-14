@@ -500,6 +500,134 @@ def fetch_grid_and_static_gee(nama_provinsi: str, step_deg: float = 0.05):
     return df[grid_cols].copy(), df[stat_cols].copy()
 
 
+def _ring_bbox(ring):
+    xs = [pt[0] for pt in ring]
+    ys = [pt[1] for pt in ring]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _geom_bbox(geom: dict):
+    gtype = geom.get("type", "")
+    coords = geom.get("coordinates", [])
+    if gtype == "Polygon" and coords:
+        return _ring_bbox(coords[0])
+    if gtype == "MultiPolygon" and coords:
+        bxs = [_ring_bbox(poly[0]) for poly in coords if poly and poly[0]]
+        if bxs:
+            return min(b[0] for b in bxs), min(b[1] for b in bxs), max(b[2] for b in bxs), max(b[3] for b in bxs)
+    return None
+
+
+def _points_in_ring_np(px: np.ndarray, py: np.ndarray, ring) -> np.ndarray:
+    """Vectorized ray-casting point-in-polygon tanpa shapely/matplotlib."""
+    arr = np.asarray(ring, dtype=np.float64)
+    if len(arr) < 3:
+        return np.zeros(len(px), dtype=bool)
+    x1 = arr[:, 0]
+    y1 = arr[:, 1]
+    x2 = np.roll(x1, -1)
+    y2 = np.roll(y1, -1)
+
+    inside = np.zeros(len(px), dtype=bool)
+    for i in range(len(x1)):
+        yi, yj = y1[i], y2[i]
+        xi, xj = x1[i], x2[i]
+        cond = (yi > py) != (yj > py)
+        if not np.any(cond):
+            continue
+        x_int = (xj - xi) * (py[cond] - yi) / ((yj - yi) + 1e-15) + xi
+        inside[cond] ^= (px[cond] < x_int)
+    return inside
+
+
+def _points_in_geom_np(px: np.ndarray, py: np.ndarray, geom: dict) -> np.ndarray:
+    gtype = geom.get("type", "")
+    coords = geom.get("coordinates", [])
+    mask = np.zeros(len(px), dtype=bool)
+    if gtype == "Polygon" and coords:
+        mask |= _points_in_ring_np(px, py, coords[0])
+    elif gtype == "MultiPolygon" and coords:
+        for poly in coords:
+            if poly and poly[0]:
+                mask |= _points_in_ring_np(px, py, poly[0])
+    return mask
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _download_idn_adm3_geoboundaries():
+    """Mengunduh GeoJSON batas Kecamatan Indonesia (ADM3 simplified) dari geoBoundaries API (gratis, tanpa API key)."""
+    meta_resp = requests.get(
+        "https://www.geoboundaries.org/api/current/gbOpen/IDN/ADM3/",
+        timeout=25,
+    )
+    meta_resp.raise_for_status()
+    meta_json = meta_resp.json()
+    gj_url = meta_json.get("simplifiedGeometryGeoJSON") or meta_json.get("gjDownloadURL")
+    if not gj_url:
+        raise RuntimeError("URL GeoJSON ADM3 tidak ditemukan di respons geoBoundaries.")
+    gj_resp = requests.get(gj_url, timeout=60)
+    gj_resp.raise_for_status()
+    return gj_resp.json()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_kecamatan_for_grid(nama_provinsi: str, _grid_df: pd.DataFrame, cache_key: str):
+    """
+    Memetakan setiap sel grid ke nama Kecamatan (ADM3 geoBoundaries) dan mengembalikan
+    GeoJSON poligon Kecamatan yang terfilter khusus untuk provinsi aktif.
+    """
+    full_gj = _download_idn_adm3_geoboundaries()
+    lons = _grid_df["lon"].to_numpy(dtype=np.float64)
+    lats = _grid_df["lat"].to_numpy(dtype=np.float64)
+    lon_min, lon_max = float(lons.min()) - 0.08, float(lons.max()) + 0.08
+    lat_min, lat_max = float(lats.min()) - 0.08, float(lats.max()) + 0.08
+
+    n_cells = len(_grid_df)
+    kec_labels = np.full(n_cells, "", dtype=object)
+    prov_features = []
+
+    for feat in full_gj.get("features", []):
+        geom = feat.get("geometry")
+        if not geom:
+            continue
+        bb = _geom_bbox(geom)
+        if bb is None:
+            continue
+        fx0, fy0, fx1, fy1 = bb
+        if fx1 < lon_min or fx0 > lon_max or fy1 < lat_min or fy0 > lat_max:
+            continue
+
+        cand = np.flatnonzero((lons >= fx0) & (lons <= fx1) & (lats >= fy0) & (lats <= fy1))
+        if len(cand) == 0:
+            continue
+        in_poly = _points_in_geom_np(lons[cand], lats[cand], geom)
+        if not np.any(in_poly):
+            continue
+
+        props = feat.get("properties", {})
+        k_name = str(props.get("shapeName") or props.get("NAME_3") or props.get("ADM3_NAME") or "").strip()
+        if not k_name:
+            continue
+        hit_idx = cand[in_poly]
+        kec_labels[hit_idx] = k_name
+        prov_features.append({
+            "type": "Feature",
+            "geometry": geom,
+            "properties": {"KECAMATAN": k_name},
+        })
+
+    # Lengkapi sel perbatasan yang belum terlabeli dengan kecamatan tetangga terdekat
+    valid_mask = np.array([len(str(x)) > 0 for x in kec_labels], dtype=bool)
+    if valid_mask.any() and (~valid_mask).any():
+        tree_kc = cKDTree(np.column_stack([lats[valid_mask], lons[valid_mask]]))
+        _, nn_idx = tree_kc.query(np.column_stack([lats[~valid_mask], lons[~valid_mask]]), k=1)
+        kec_labels[~valid_mask] = kec_labels[valid_mask][nn_idx]
+
+    kec_series = pd.Series(kec_labels).replace("", "Lainnya").to_numpy()
+    kec_df = pd.DataFrame({"sel_id": _grid_df["sel_id"].to_numpy(), "kecamatan": kec_series})
+    return kec_df, {"type": "FeatureCollection", "features": prov_features}
+
+
 @st.cache_data(ttl=86400)
 def fetch_kabupaten_geojson_gee(nama_provinsi: str):
     """
@@ -1680,6 +1808,84 @@ def evaluasi_level_kabupaten(hasil_df: pd.DataFrame, alert_df: pd.DataFrame, has
     return kab_df, summary
 
 
+def evaluasi_level_kecamatan(hasil_df: pd.DataFrame, alert_df: pd.DataFrame, has_gt: bool):
+    """
+    Mengevaluasi peringatan dini pada unit administratif Kecamatan (ADM3).
+    Sebuah Kecamatan dinyatakan 'Siaga' jika memiliki >= 1 sel alarm aktif.
+    """
+    if "kecamatan" not in hasil_df.columns:
+        return pd.DataFrame(), {}
+    valid_k = hasil_df["kecamatan"].astype(str)
+    if valid_k.nunique() <= 1 and valid_k.iloc[0] in ("Lainnya", "Tidak diketahui", ""):
+        return pd.DataFrame(), {}
+
+    al_counts = alert_df.groupby("kecamatan").size().to_dict() if len(alert_df) > 0 else {}
+    kab_mode_map = (
+        hasil_df.groupby("kecamatan")["kabupaten"].agg(lambda s: str(s.mode().iloc[0]) if len(s) > 0 else "-").to_dict()
+        if "kabupaten" in hasil_df.columns else {}
+    )
+
+    rows = []
+    for kec, grp in hasil_df.groupby("kecamatan", sort=True):
+        n_sel = len(grp)
+        n_al = int(al_counts.get(kec, 0))
+        p_max = float(grp["prob_risiko"].max()) * 100.0
+        exp_p = float(grp["prob_risiko"].sum())
+        hs_lag0 = int(grp["cnt_lag0"].sum())
+        is_alarm = n_al > 0
+
+        row = {
+            "Kecamatan": str(kec),
+            "Kabupaten/Kota": kab_mode_map.get(kec, "-"),
+            "Status": "🚨 SIAGA" if is_alarm else "🟢 AMAN",
+            "Prob Maks (%)": round(p_max, 1),
+            "Sel Alarm": n_al,
+            "Hotspot Lag0": hs_lag0,
+            "Ekspektasi ∑p": round(exp_p, 1),
+            "Total Sel": n_sel,
+        }
+        if has_gt:
+            gt_cells = int((grp["gt_cnt"] > 0).sum())
+            gt_det = int(grp["gt_cnt"].sum())
+            is_gt = gt_cells > 0
+            if is_alarm and is_gt:
+                st_lbl = "✅ HIT"
+            elif is_alarm and not is_gt:
+                st_lbl = "❌ FALSE ALARM"
+            elif not is_alarm and is_gt:
+                st_lbl = "⚠️ MISS"
+            else:
+                st_lbl = "🟢 AMAN (TN)"
+            row["Status"] = st_lbl
+            row["GT Sel Aktif"] = gt_cells
+            row["GT Deteksi"] = gt_det
+        rows.append(row)
+
+    kec_df = pd.DataFrame(rows).sort_values(["Sel Alarm", "Prob Maks (%)"], ascending=[False, False]).reset_index(drop=True)
+    summary = {
+        "n_kec_total": len(kec_df),
+        "n_kec_alarm": int((kec_df["Sel Alarm"] > 0).sum()),
+        "top_kec": str(kec_df.iloc[0]["Kecamatan"]) if len(kec_df) > 0 else "-",
+        "top_kec_prob": float(kec_df.iloc[0]["Prob Maks (%)"]) if len(kec_df) > 0 else 0.0,
+    }
+    if has_gt:
+        n_al_k = summary["n_kec_alarm"]
+        n_gt_k = int((kec_df["GT Sel Aktif"] > 0).sum())
+        n_hit_k = int(((kec_df["Sel Alarm"] > 0) & (kec_df["GT Sel Aktif"] > 0)).sum())
+        prec_k = (n_hit_k / float(n_al_k) * 100.0) if n_al_k > 0 else 0.0
+        rec_k = (n_hit_k / float(n_gt_k) * 100.0) if n_gt_k > 0 else 0.0
+        f1_k = (2.0 * prec_k * rec_k / (prec_k + rec_k)) if (prec_k + rec_k) > 0 else 0.0
+        summary.update({
+            "n_kec_gt": n_gt_k,
+            "n_kec_hit": n_hit_k,
+            "prec_kec": round(prec_k, 1),
+            "far_kec": round(100.0 - prec_k, 1) if n_al_k > 0 else 0.0,
+            "rec_kec": round(rec_k, 1),
+            "f1_kec": round(f1_k, 1),
+        })
+    return kec_df, summary
+
+
 def simulasi_ambang_probabilitas(
     hasil_df: pd.DataFrame,
     cand_df: pd.DataFrame,
@@ -2319,6 +2525,18 @@ with tab_peta:
                 hasil["prob_raw"] = prob_raw.astype(np.float32)
                 hasil["prob_risiko"] = prob
 
+                # Tarik pemetaan & poligon Kecamatan (geoBoundaries ADM3)
+                try:
+                    kec_map_df, kec_gj = fetch_kecamatan_for_grid(
+                        wilayah, grid_df, f"adm3_{wilayah}_{len(grid_df)}"
+                    )
+                    hasil = hasil.merge(kec_map_df, on="sel_id", how="left")
+                    hasil["kecamatan"] = hasil["kecamatan"].fillna("Lainnya").astype(str)
+                    st.session_state["kec_geojson_aktif"] = kec_gj
+                except Exception:
+                    hasil["kecamatan"] = "Lainnya"
+                    st.session_state["kec_geojson_aktif"] = None
+
                 has_gt = False
                 gt_label_src = ""
                 if gt_source == "Upload CSV Hotspot (NASA FIRMS / SiPongi+)":
@@ -2406,6 +2624,7 @@ with tab_peta:
         n_alarm = len(alert_df)
         n_zona = len(zona_df)
         kab_df, kab_summary = evaluasi_level_kabupaten(hasil, alert_df, has_gt)
+        kec_df, kec_summary = evaluasi_level_kecamatan(hasil, alert_df, has_gt)
         eff_th_pct = gr_stats["eff_th_pct"]
         exp_active_cells = gr_stats["exp_sump"]
 
@@ -2552,6 +2771,30 @@ with tab_peta:
                     z_status_map[z_nm] = "✅ VALID (HIT)" if len(z_nb & gt_coord_set) > 0 else "❌ FALSE ALARM"
                 zona_df["status"] = zona_df["zona_siaga"].map(z_status_map).fillna("❌ FALSE ALARM")
 
+            if len(kec_df) > 0:
+                st.markdown("##### 🏘️ Evaluasi Level Kecamatan (ADM3 — Skala Operasional)")
+                kc1, kc2, kc3, kc4 = st.columns(4)
+                kc1.metric(
+                    "Precision Kecamatan",
+                    f"{kec_summary.get('prec_kec', 0.0):.1f}%",
+                    delta=f"{kec_summary.get('n_kec_hit', 0)}/{kec_summary.get('n_kec_alarm', 0)} kec valid | FAR: {kec_summary.get('far_kec', 0.0):.1f}%",
+                )
+                kc2.metric(
+                    "Recall & F1 Kecamatan",
+                    f"{kec_summary.get('rec_kec', 0.0):.1f}%",
+                    delta=f"{kec_summary.get('n_kec_hit', 0)}/{kec_summary.get('n_kec_gt', 0)} kec terbakar | F1: {kec_summary.get('f1_kec', 0.0):.1f}%",
+                )
+                kc3.metric(
+                    "Precision Zona Siaga (Klaster)",
+                    f"{prec_zona_act:.1f}%",
+                    delta=f"{valid_zonas}/{n_zona} zona valid | FAR: {far_zona_act:.1f}%",
+                )
+                kc4.metric(
+                    "Kecamatan Risiko Tertinggi",
+                    kec_summary.get("top_kec", "-"),
+                    delta=f"Prob Maks: {kec_summary.get('top_kec_prob', 0.0):.1f}% ({kec_summary.get('n_kec_total', 0)} kecamatan)",
+                )
+
             if len(kab_df) > 0:
                 st.markdown("##### 🏛️ Evaluasi Level Kabupaten/Kota & Klaster Zona Siaga")
                 m1, m2, m3, m4 = st.columns(4)
@@ -2585,6 +2828,7 @@ with tab_peta:
         map_style = st.radio(
             "🗺️ Tampilan Peta Risiko",
             [
+                "🏘️ Zona Kecamatan (Poligon Wilayah)",
                 "🏛️ Zona Kabupaten/Kota (Poligon Wilayah)",
                 "🔶 Zona Klaster Siaga (Poligon Area Risiko)",
                 "📍 Titik Sel Grid (Detail 5,5 km)",
@@ -2614,8 +2858,61 @@ with tab_peta:
         th_tinggi_z = 40.0 if is_calibrated_3x3 else 14.0
 
         kab_alarm_set = set(kab_df.loc[kab_df["Sel Alarm"] > 0, "Kabupaten/Kota"].astype(str)) if len(kab_df) > 0 else set()
+        kec_alarm_set = set(kec_df.loc[kec_df["Sel Alarm"] > 0, "Kecamatan"].astype(str)) if len(kec_df) > 0 else set()
 
-        if map_style == "🏛️ Zona Kabupaten/Kota (Poligon Wilayah)":
+        if map_style == "🏘️ Zona Kecamatan (Poligon Wilayah)":
+            kec_geojson = st.session_state.get("kec_geojson_aktif")
+            if kec_geojson is not None and len(kec_geojson.get("features", [])) > 0 and len(kec_df) > 0:
+                kec_lookup = {str(r["Kecamatan"]): r for _, r in kec_df.iterrows()}
+                fg_kec = folium.FeatureGroup(name=f"Zona Kecamatan ({len(kec_alarm_set)}/{len(kec_df)} Siaga)").add_to(m)
+
+                for feat in kec_geojson.get("features", []):
+                    kc_name = str(feat.get("properties", {}).get("KECAMATAN", ""))
+                    kc_row = kec_lookup.get(kc_name)
+                    n_al_kc = int(kc_row["Sel Alarm"]) if kc_row is not None else 0
+                    p_max_kc = float(kc_row["Prob Maks (%)"]) if kc_row is not None else 0.0
+                    kab_kc = str(kc_row["Kabupaten/Kota"]) if kc_row is not None else "-"
+                    st_kc = str(kc_row["Status"]) if kc_row is not None else "🟢 AMAN"
+                    gt_det_kc = int(kc_row["GT Deteksi"]) if (kc_row is not None and has_gt and "GT Deteksi" in kc_row) else 0
+
+                    if n_al_kc == 0:
+                        f_col, f_op = "#86efac", 0.18
+                    elif p_max_kc >= th_kritis_z:
+                        f_col, f_op = "#d90429", 0.58
+                    elif p_max_kc >= th_tinggi_z:
+                        f_col, f_op = "#f97316", 0.52
+                    else:
+                        f_col, f_op = "#eab308", 0.46
+
+                    gt_txt = f"<br><b>Aktual GT:</b> {gt_det_kc} deteksi" if has_gt else ""
+                    popup_html = (
+                        f"<b>🏘️ Kec. {kc_name}</b> ({st_kc})<br>"
+                        f"Kabupaten/Kota: {kab_kc}<br>"
+                        f"Probabilitas Maks: <b>{p_max_kc:.1f}%</b><br>"
+                        f"Sel Alarm: {n_al_kc} sel"
+                        f"{gt_txt}"
+                    )
+                    folium.GeoJson(
+                        feat,
+                        style_function=lambda _x, fc=f_col, fo=f_op: {
+                            "fillColor": fc,
+                            "color": "#0f172a",
+                            "weight": 1.3,
+                            "fillOpacity": fo,
+                        },
+                        tooltip=f"Kec. {kc_name} ({kab_kc}): {st_kc} — Maks {p_max_kc:.1f}% ({n_al_kc} sel)",
+                        popup=folium.Popup(popup_html, max_width=270),
+                    ).add_to(fg_kec)
+            else:
+                st.info("ℹ️ Poligon Kecamatan (geoBoundaries ADM3) belum tersedia; menampilkan Zona Kabupaten/Kota.")
+                map_style = "🏛️ Zona Kabupaten/Kota (Poligon Wilayah)"
+
+        if map_style == "🏘️ Zona Kecamatan (Poligon Wilayah)":
+            st.caption(
+                f"Legenda Zona Kecamatan (v{aktif_ver}): 🔴 **Merah** = Kritis (≥{th_kritis_z:.0f}%) | 🟠 **Oranye** = Tinggi ({th_tinggi_z:.0f}%–{th_kritis_z:.0f}%) | "
+                "🟡 **Kuning** = Waspada (Siaga) | 🟢 **Hijau** = Aman | 🩵 **Cyan** = Titik Api Masuk Kecamatan Siaga (HIT) | 🔵 **Biru** = Di Luar Zona (MISS)."
+            )
+        elif map_style == "🏛️ Zona Kabupaten/Kota (Poligon Wilayah)":
             kab_geojson = None
             ok_gee_poly, _ = init_gee()
             if ok_gee_poly:
@@ -2752,7 +3049,10 @@ with tab_peta:
             } if n_alarm > 0 else set()
 
             for r in gt_cells.itertuples():
-                if map_style == "🏛️ Zona Kabupaten/Kota (Poligon Wilayah)" and len(kab_alarm_set) > 0:
+                if map_style == "🏘️ Zona Kecamatan (Poligon Wilayah)" and len(kec_alarm_set) > 0:
+                    is_hit = str(getattr(r, "kecamatan", "")) in kec_alarm_set
+                    status_txt = f"✅ HIT (Masuk Kec. {getattr(r, 'kecamatan', '-')})" if is_hit else "❌ MISS (Di Luar Kec. Siaga)"
+                elif map_style == "🏛️ Zona Kabupaten/Kota (Poligon Wilayah)" and len(kab_alarm_set) > 0:
                     is_hit = str(getattr(r, "kabupaten", "")) in kab_alarm_set
                     status_txt = f"✅ HIT (Masuk Zona {getattr(r, 'kabupaten', '-')})" if is_hit else "❌ MISS (Di Luar Zona Siaga)"
                 else:
@@ -2859,7 +3159,14 @@ with tab_peta:
             disabled=(n_alarm == 0),
         )
 
-        # Ringkasan Level Kabupaten/Kota & Zona Siaga (Klaster)
+        # Ringkasan Level Kecamatan, Kabupaten/Kota & Zona Siaga (Klaster)
+        if len(kec_df) > 0:
+            with st.expander(
+                f"🏘️ Ringkasan Level Kecamatan ({kec_summary.get('n_kec_alarm', 0)}/{kec_summary.get('n_kec_total', 0)} Kecamatan Siaga)",
+                expanded=True,
+            ):
+                st.dataframe(kec_df, use_container_width=True, hide_index=True)
+
         if len(kab_df) > 0:
             with st.expander(
                 f"🏛️ Ringkasan Level Kabupaten/Kota ({kab_summary.get('n_kab_alarm', 0)}/{kab_summary.get('n_kab_total', 0)} Kabupaten Siaga)",
@@ -2885,7 +3192,7 @@ with tab_peta:
             )
         else:
             cols_show = [
-                "zona_siaga", "kabupaten", "peringkat", "sel_id", "lat", "lon", "prob_risiko", "tier_risiko",
+                "zona_siaga", "kecamatan", "kabupaten", "peringkat", "sel_id", "lat", "lon", "prob_risiko", "tier_risiko",
                 "cnt_lag0", "upwind_fire_x_wind", "consec_active_weeks", "cnt_sum26", "weeks_since",
                 "hist_rate_ewma", "rain_lag0", "dry_4w", "vpd_lag0", "tmax_lag0",
                 "soil_moist_lag0", "ndmi_lag0", "peat_ml"
