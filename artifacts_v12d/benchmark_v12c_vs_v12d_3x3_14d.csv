@@ -1,0 +1,3 @@
+model,calibrator,ROC_AUC,PR_AUC,Brier,ECE,LogLoss,Recall@50,Prec@50,Lift@50
+v12c_Trained3x3_7d_Eval14d,beta,0.85468,0.29759,0.049454,0.007989,0.17804,9.13,26.93,5.05
+v12d_Trained3x3_14d_Eval14d,beta,0.85971,0.31395,0.048585,0.006858,0.1749,9.13,26.92,5.15
